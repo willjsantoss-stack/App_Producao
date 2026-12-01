@@ -253,12 +253,12 @@ def init_db():
 
 # Executa a criação das tabelas APENAS UMA VEZ no servidor (Global)
 @st.cache_resource
-def inicializar_banco_seguro():
+def inicializar_banco_seguro(versao_schema: str):
     init_db()
     return True
 
-inicializar_banco_seguro()
-#teste
+# Sempre que adicionar novas colunas/tabelas em init_db(), incremente esta versão
+inicializar_banco_seguro("v2_aps_2026")
 
 st.markdown("""
     <style>
