@@ -2215,7 +2215,11 @@ elif menu_selecionado == "📅 Planejamento de Carga":
     st.markdown("## 📅 Planejamento de Carga de Máquina e Operador")
     
     if user_role != "viewer":
-        tab_aps_auto, tab_aps_manual = st.tabs(["🤖 Alocação Automática (APS)", "✋ Alocação Manual & Limpeza"])
+        tab_aps_auto, tab_aps_manual, tab_aps_sim = st.tabs([
+            "🤖 Alocação Automática (APS)",
+            "✋ Alocação Manual & Limpeza",
+            "🧪 Simulador de Cenários (What-If)"
+        ])
 
         with tab_aps_auto:
             st.write("Selecione os projetos (SOs) pendentes para o sistema alocar automaticamente os operadores respeitando etapas, prioridades e capacidade finita.")
@@ -2610,6 +2614,318 @@ elif menu_selecionado == "📅 Planejamento de Carga":
                                     st.rerun()
                     else:
                         st.info("Não há nenhum cronograma ativo para limpar.")
+
+        with tab_aps_sim:
+            st.info("🔒 **Modo Sandbox (Memória):** Todas as simulações abaixo rodam apenas em memória RAM para análise de impacto. Nenhum dado do Supabase é alterado.")
+
+            # Inicializa listas temporárias de simulação na sessão
+            if 'sim_novas_wos' not in st.session_state:
+                st.session_state['sim_novas_wos'] = []
+            if 'sim_ausencias' not in st.session_state:
+                st.session_state['sim_ausencias'] = []
+            if 'sim_extras_ops' not in st.session_state:
+                st.session_state['sim_extras_ops'] = []
+            if 'sim_overrides_so' not in st.session_state:
+                st.session_state['sim_overrides_so'] = {}
+
+            # Carrega base atual para os seletores
+            df_sim_wos_db = pd.read_sql_query("""
+                SELECT so, wo, linha, customer, product_name, qtde, horas_vendidas,
+                       data_inicio_prevista, COALESCE(ordem_execucao, 1) as ordem_execucao,
+                       COALESCE(prioridade, 2) as prioridade, COALESCE(max_ops, 1) as max_ops
+                FROM projetos
+                WHERE (UPPER(TRIM(status_producao)) != 'FINALIZADO' OR status_producao IS NULL)
+            """, engine)
+            df_sim_colabs_db = pd.read_sql_query(
+                "SELECT matricula, nome, linha, data_admissao FROM colaboradores WHERE data_demissao IS NULL OR data_demissao = '' ORDER BY nome",
+                engine
+            )
+            linhas_sim = sorted(df_sim_colabs_db['linha'].dropna().unique().tolist())
+
+            col_s1, col_s2, col_s3 = st.columns(3)
+
+            # 1. ENTRADA DE NOVO PROJETO FICTÍCIO
+            with col_s1:
+                with st.container(border=True):
+                    st.markdown("#### ➕ 1. Novo Projeto (Fictício)")
+                    sim_so = st.text_input("SO Simulada:", value="SIM-001", key="sim_in_so")
+                    sim_linha = st.selectbox("Linha / Setor:", linhas_sim if linhas_sim else ["Geral"], key="sim_in_linha")
+                    c_sh1, c_sh2 = st.columns(2)
+                    sim_horas = c_sh1.number_input("Horas:", min_value=1.0, value=40.0, step=4.0, key="sim_in_horas")
+                    sim_etapa = c_sh2.number_input("Etapa:", min_value=1, max_value=10, value=1, step=1, key="sim_in_etapa")
+                    c_sh3, c_sh4 = st.columns(2)
+                    sim_prio = c_sh3.selectbox("Prioridade:", ["1 - Urgente", "2 - Normal", "3 - Baixa"], index=0, key="sim_in_prio")
+                    sim_max_ops = c_sh4.number_input("Máx Ops:", min_value=1, max_value=10, value=1, step=1, key="sim_in_maxops")
+                    sim_dt_ini = st.date_input("Início Previsto:", value=date.today(), format="DD/MM/YYYY", key="sim_in_dt")
+
+                    if st.button("Adicionar WO à Simulação", use_container_width=True, key="btn_add_sim_wo"):
+                        prio_num = int(sim_prio.split(" - ")[0])
+                        wo_num = f"{sim_so.strip()}-W{len(st.session_state['sim_novas_wos']) + 1}"
+                        st.session_state['sim_novas_wos'].append({
+                            'so': sim_so.strip(),
+                            'wo': wo_num,
+                            'linha': sim_linha,
+                            'customer': 'SIMULAÇÃO',
+                            'product_name': f'Cenário ({sim_linha})',
+                            'qtde': 1,
+                            'horas_vendidas': float(sim_horas),
+                            'data_inicio_prevista': sim_dt_ini.strftime("%Y-%m-%d"),
+                            'ordem_execucao': int(sim_etapa),
+                            'prioridade': prio_num,
+                            'max_ops': int(sim_max_ops)
+                        })
+                        st.rerun()
+
+            # 2. ALTERAR PRAZO / PRIORIDADE DE PROJETO EXISTENTE
+            with col_s2:
+                with st.container(border=True):
+                    st.markdown("#### ⏩ 2. Alterar Prazo / Prioridade")
+                    sos_ativas_sim = sorted(df_sim_wos_db['so'].dropna().unique().tolist())
+                    if sos_ativas_sim:
+                        so_mod_sel = st.selectbox("Projeto (SO) Existente:", sos_ativas_sim, key="sim_mod_so")
+                        nova_prio_sim = st.selectbox("Nova Prioridade:", ["1 - Urgente", "2 - Normal", "3 - Baixa"], index=0, key="sim_mod_prio")
+                        nova_dt_sim = st.date_input("Nova Data de Início:", value=date.today(), format="DD/MM/YYYY", key="sim_mod_dt")
+                        if st.button("Aplicar Ajuste na SO", use_container_width=True, key="btn_add_sim_mod"):
+                            st.session_state['sim_overrides_so'][so_mod_sel] = {
+                                'prioridade': int(nova_prio_sim.split(" - ")[0]),
+                                'data_inicio_prevista': nova_dt_sim.strftime("%Y-%m-%d")
+                            }
+                            st.rerun()
+                    else:
+                        st.caption("Nenhuma SO ativa cadastrada.")
+
+            # 3. INDISPONIBILIDADE OU REFORÇO DE EQUIPE
+            with col_s3:
+                with st.container(border=True):
+                    st.markdown("#### 👥 3. Recursos (Ausência / Reforço)")
+                    modo_rec = st.radio("Tipo de Ajuste:", ["Simular Ausência", "Adicionar Recurso Extra"], horizontal=True, key="sim_rec_modo")
+                    if modo_rec == "Simular Ausência":
+                        ops_sim_list = [f"{r['matricula']} - {r['nome']} ({r['linha']})" for _, r in df_sim_colabs_db.iterrows()]
+                        op_aus_sel = st.selectbox("Operador Indisponível:", ops_sim_list if ops_sim_list else ["- Vazio -"], key="sim_aus_op")
+                        c_au1, c_au2 = st.columns(2)
+                        dt_aus_ini = c_au1.date_input("De:", value=date.today(), format="DD/MM/YYYY", key="sim_aus_ini")
+                        dt_aus_fim = c_au2.date_input("Até:", value=date.today() + timedelta(days=5), format="DD/MM/YYYY", key="sim_aus_fim")
+                        if st.button("Adicionar Ausência", use_container_width=True, key="btn_add_sim_aus"):
+                            if op_aus_sel != "- Vazio -" and dt_aus_ini <= dt_aus_fim:
+                                st.session_state['sim_ausencias'].append({
+                                    'matricula': op_aus_sel.split(" - ")[0].strip(),
+                                    'label': op_aus_sel,
+                                    'inicio': dt_aus_ini,
+                                    'fim': dt_aus_fim
+                                })
+                                st.rerun()
+                    else:
+                        linha_ext_sel = st.selectbox("Linha do Reforço:", linhas_sim if linhas_sim else ["Geral"], key="sim_ext_linha")
+                        qtd_ext = st.number_input("Qtd. Operadores Extras:", min_value=1, max_value=10, value=1, step=1, key="sim_ext_qtd")
+                        if st.button("Adicionar Reforço", use_container_width=True, key="btn_add_sim_ext"):
+                            for k_ext in range(int(qtd_ext)):
+                                idx_v = len(st.session_state['sim_extras_ops']) + 1
+                                st.session_state['sim_extras_ops'].append({
+                                    'matricula': f"SIM-TER-{idx_v}",
+                                    'nome': f"EXTRA {idx_v} ({linha_ext_sel})",
+                                    'linha': linha_ext_sel,
+                                    'data_admissao': date.today().strftime("%Y-%m-%d")
+                                })
+                            st.rerun()
+
+            # Resumo das alterações montadas no cenário
+            tem_cenario = any([
+                st.session_state['sim_novas_wos'],
+                st.session_state['sim_overrides_so'],
+                st.session_state['sim_ausencias'],
+                st.session_state['sim_extras_ops']
+            ])
+
+            if tem_cenario:
+                with st.expander("📋 Premissas Ativas neste Cenário", expanded=True):
+                    if st.session_state['sim_novas_wos']:
+                        st.markdown(f"**Novas WOs ({len(st.session_state['sim_novas_wos'])}):** " + ", ".join([f"{w['so']}/{w['linha']} ({w['horas_vendidas']}h, Et.{w['ordem_execucao']})" for w in st.session_state['sim_novas_wos']]))
+                    if st.session_state['sim_overrides_so']:
+                        st.markdown("**SOs Ajustadas:** " + ", ".join([f"{k} (Prio {v['prioridade']}, Início {v['data_inicio_prevista']})" for k, v in st.session_state['sim_overrides_so'].items()]))
+                    if st.session_state['sim_ausencias']:
+                        st.markdown("**Ausências Simuladas:** " + ", ".join([f"{a['label']} ({a['inicio'].strftime('%d/%m')} a {a['fim'].strftime('%d/%m')})" for a in st.session_state['sim_ausencias']]))
+                    if st.session_state['sim_extras_ops']:
+                        st.markdown(f"**Reforços de Equipe:** +{len(st.session_state['sim_extras_ops'])} operador(es) extra(s)")
+
+            c_run1, c_run2, c_run3 = st.columns([2, 1, 1])
+            fator_sim = c_run1.slider("Margem de Segurança da Simulação (%):", 0, 50, 10, 5, key="sl_fator_sim")
+            btn_rodar_sim = c_run2.button("🧪 Rodar Simulação", type="primary", use_container_width=True, key="btn_exec_sim")
+            if c_run3.button("🔄 Limpar Cenário", use_container_width=True, key="btn_limpar_sim"):
+                st.session_state['sim_novas_wos'] = []
+                st.session_state['sim_ausencias'] = []
+                st.session_state['sim_extras_ops'] = []
+                st.session_state['sim_overrides_so'] = {}
+                st.session_state.pop('sim_resultado', None)
+                st.rerun()
+
+            if btn_rodar_sim:
+                with st.spinner("Comparando Cenário Base vs. Cenário Simulado em memória..."):
+                    cursor.execute("SELECT data FROM feriados")
+                    feriados_sim = {str(r[0]).strip() for r in cursor.fetchall()}
+
+                    df_ferias_sim = pd.read_sql_query("SELECT matricula, data_inicio, data_fim FROM ferias_colaboradores", engine)
+                    ferias_base = set()
+                    for _, vf in df_ferias_sim.iterrows():
+                        m_f = str(vf['matricula']).strip()
+                        try:
+                            d1 = pd.to_datetime(vf['data_inicio']).date()
+                            d2 = pd.to_datetime(vf['data_fim']).date()
+                            for k_d in range((d2 - d1).days + 1):
+                                ferias_base.add((m_f, d1 + timedelta(days=k_d)))
+                        except:
+                            pass
+
+                    df_aus_sim = pd.read_sql_query(
+                        "SELECT matricula, data_registro, SUM(horas_normais) as h_aus FROM apontamentos WHERE tipo IN ('Atestado / Justificada', 'Falta/Atraso') GROUP BY matricula, data_registro",
+                        engine
+                    )
+                    aus_base = {}
+                    for _, ra in df_aus_sim.iterrows():
+                        try:
+                            dt_a = pd.to_datetime(ra['data_registro'], format="%d/%m/%Y").strftime("%Y-%m-%d")
+                            aus_base[(str(ra['matricula']).strip(), dt_a)] = float(ra['h_aus'] or 0.0)
+                        except:
+                            pass
+
+                    df_params_sim = pd.read_sql_query(
+                        "SELECT data_inicio, data_fim, carga_seg_qui, carga_sexta FROM parametros_jornada ORDER BY data_inicio DESC",
+                        engine
+                    )
+
+                    # 1. CENÁRIO BASE (Replanejamento limpo das OPs ativas atuais)
+                    df_plan_vazio = pd.DataFrame(columns=['data_planejada', 'matricula', 'so', 'wo', 'unidade', 'horas_planejadas'])
+                    df_base_res, _ = executar_motor_alocacao_automatica(
+                        df_wos_alvo=df_sim_wos_db,
+                        df_colabs=df_sim_colabs_db,
+                        df_plan_existente=df_plan_vazio,
+                        feriados_set=feriados_sim,
+                        ferias_set=ferias_base,
+                        ausencias_dict=aus_base,
+                        df_params_jornada=df_params_sim,
+                        fator_seguranca_pct=fator_sim,
+                        horizonte_dias=180
+                    )
+
+                    # 2. CENÁRIO SIMULADO (Com novas WOs, overrides, ausências e reforços)
+                    df_wos_sim = df_sim_wos_db.copy()
+                    for so_ov, ov_vals in st.session_state['sim_overrides_so'].items():
+                        mask_ov = df_wos_sim['so'] == so_ov
+                        df_wos_sim.loc[mask_ov, 'prioridade'] = ov_vals['prioridade']
+                        df_wos_sim.loc[mask_ov, 'data_inicio_prevista'] = ov_vals['data_inicio_prevista']
+
+                    if st.session_state['sim_novas_wos']:
+                        df_wos_sim = pd.concat([df_wos_sim, pd.DataFrame(st.session_state['sim_novas_wos'])], ignore_index=True)
+
+                    df_colabs_sim = df_sim_colabs_db.copy()
+                    if st.session_state['sim_extras_ops']:
+                        df_colabs_sim = pd.concat([df_colabs_sim, pd.DataFrame(st.session_state['sim_extras_ops'])], ignore_index=True)
+
+                    ferias_sim_run = set(ferias_base)
+                    for aus_item in st.session_state['sim_ausencias']:
+                        for k_a in range((aus_item['fim'] - aus_item['inicio']).days + 1):
+                            ferias_sim_run.add((aus_item['matricula'], aus_item['inicio'] + timedelta(days=k_a)))
+
+                    df_sim_res, alertas_sim = executar_motor_alocacao_automatica(
+                        df_wos_alvo=df_wos_sim,
+                        df_colabs=df_colabs_sim,
+                        df_plan_existente=df_plan_vazio,
+                        feriados_set=feriados_sim,
+                        ferias_set=ferias_sim_run,
+                        ausencias_dict=aus_base,
+                        df_params_jornada=df_params_sim,
+                        fator_seguranca_pct=fator_sim,
+                        horizonte_dias=180
+                    )
+
+                    st.session_state['sim_resultado'] = (df_base_res, df_sim_res, alertas_sim)
+
+            # EXIBIÇÃO DO IMPACTO (ANTES vs DEPOIS)
+            if 'sim_resultado' in st.session_state:
+                df_b_res, df_s_res, alertas_s = st.session_state['sim_resultado']
+                for al_s in alertas_s:
+                    st.warning(al_s)
+
+                if not df_s_res.empty:
+                    fim_base = df_b_res.groupby('so')['data_planejada'].max().reset_index().rename(columns={'data_planejada': 'Fim_Base'}) if not df_b_res.empty else pd.DataFrame(columns=['so', 'Fim_Base'])
+                    fim_sim = df_s_res.groupby('so').agg(
+                        Inicio_Sim=('data_planejada', 'min'),
+                        Fim_Sim=('data_planejada', 'max'),
+                        Horas_Sim=('horas_planejadas', 'sum')
+                    ).reset_index()
+
+                    df_comp = pd.merge(fim_sim, fim_base, on='so', how='outer')
+                    df_comp['dt_b'] = pd.to_datetime(df_comp['Fim_Base'], errors='coerce')
+                    df_comp['dt_s'] = pd.to_datetime(df_comp['Fim_Sim'], errors='coerce')
+                    df_comp['Impacto (Dias)'] = (df_comp['dt_s'] - df_comp['dt_b']).dt.days
+
+                    atrasados = df_comp[df_comp['Impacto (Dias)'] > 0]
+                    adiantados = df_comp[df_comp['Impacto (Dias)'] < 0]
+                    maior_atraso = int(atrasados['Impacto (Dias)'].max()) if not atrasados.empty else 0
+
+                    km1, km2, km3, km4 = st.columns(4)
+                    km1.metric("Projetos Atrasados", len(atrasados), delta=f"+{maior_atraso}d máx." if maior_atraso > 0 else "Sem atraso", delta_color="inverse")
+                    km2.metric("Projetos Adiantados", len(adiantados))
+                    km3.metric("Carga Total Simulada", f"{df_s_res['horas_planejadas'].sum():.0f}h")
+                    km4.metric("Operadores Envolvidos", df_s_res['matricula'].nunique())
+
+                    st.markdown("#### 📊 Comparativo de Prazos por Projeto (Antes vs. Depois)")
+                    df_comp_view = padronizar_datas_para_tela(df_comp.copy(), ['Fim_Base', 'Inicio_Sim', 'Fim_Sim'])
+                    df_comp_view['Status Impacto'] = df_comp['Impacto (Dias)'].apply(
+                        lambda x: "🆕 Novo Projeto" if pd.isna(x) else (f"🔴 +{int(x)} dias" if x > 0 else (f"🟢 {int(x)} dias" if x < 0 else "⚪ Sem impacto"))
+                    )
+                    st.dataframe(
+                        df_comp_view[['so', 'Fim_Base', 'Inicio_Sim', 'Fim_Sim', 'Horas_Sim', 'Status Impacto']].rename(columns={
+                            'so': 'SO', 'Fim_Base': 'Término Atual', 'Inicio_Sim': 'Início Simulado',
+                            'Fim_Sim': 'Término Simulado', 'Horas_Sim': 'Horas (h)'
+                        }),
+                        width="stretch",
+                        hide_index=True
+                    )
+
+                    # Gantt do Cenário Simulado
+                    df_g_sim = df_s_res.groupby(['so', 'wo', 'linha', 'ordem_execucao', 'operador'], as_index=False).agg(
+                        Inicio=('data_planejada', 'min'),
+                        Fim=('data_planejada', 'max'),
+                        Horas=('horas_planejadas', 'sum')
+                    )
+                    df_g_sim['start_dt'] = pd.to_datetime(df_g_sim['Inicio'])
+                    df_g_sim['end_dt'] = pd.to_datetime(df_g_sim['Fim']) + pd.Timedelta(hours=23, minutes=59)
+                    df_g_sim['Raia'] = "[" + df_g_sim['linha'] + "] " + df_g_sim['operador'].apply(lambda x: str(x).split()[0])
+
+                    fig_sim = px.timeline(
+                        df_g_sim, x_start="start_dt", x_end="end_dt", y="Raia", color="so",
+                        hover_data=['wo', 'ordem_execucao', 'Horas'],
+                        title="Gantt do Cenário Simulado (Memória - Não Gravado)"
+                    )
+                    fig_sim.update_yaxes(autorange="reversed", title="")
+                    fig_sim.update_layout(height=max(350, len(df_g_sim['Raia'].unique()) * 36), margin=dict(t=40, b=20))
+                    st.plotly_chart(fig_sim, use_container_width=True, key="gantt_simulador_aps")
+
+                    # Exportar Simulação para Excel
+                    out_sim = io.BytesIO()
+                    with pd.ExcelWriter(out_sim, engine='openpyxl') as writer:
+                        df_comp_view[['so', 'Fim_Base', 'Inicio_Sim', 'Fim_Sim', 'Horas_Sim', 'Status Impacto']].to_excel(
+                            writer, index=False, sheet_name='Impacto_Prazos'
+                        )
+                        df_s_exp = padronizar_datas_para_tela(df_s_res.copy(), ['data_planejada'])
+                        df_s_exp.to_excel(writer, index=False, sheet_name='Alocacao_Simulada')
+                        for s_name in writer.sheets:
+                            ws = writer.sheets[s_name]
+                            for col in ws.columns:
+                                max_len = max(len(str(c.value or "")) for c in col)
+                                ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 45)
+
+                    st.download_button(
+                        label="📥 Baixar Relatório da Simulação (.xlsx)",
+                        data=out_sim.getvalue(),
+                        file_name=f"Simulacao_Cenario_PCP_{date.today().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="dl_sim_aps_xlsx"
+                    )
+                else:
+                    st.warning("O cenário simulado não gerou alocações.")
+
         st.markdown("---")
 
     # A PARTIR DAQUI SÃO OS GRÁFICOS SOLICITADOS (RODAM LIVREMENTE EM MODOS ADMIN E VIEW)
