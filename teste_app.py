@@ -513,6 +513,201 @@ def preparar_imagem_pdf(caminho):
     except Exception as e: 
         print(f"Erro ao processar imagem: {e}")
         return None
+# ==========================================
+# MOTOR APS LITE - ALOCAÇÃO AUTOMÁTICA (FASE 2)
+# ==========================================
+def executar_motor_alocacao_automatica(
+    df_wos_alvo,
+    df_colabs,
+    df_plan_existente,
+    feriados_set,
+    ferias_set,
+    ausencias_dict,
+    df_params_jornada,
+    fator_seguranca_pct=10,
+    horizonte_dias=180
+):
+    """
+    Aloca WOs automaticamente em memória respeitando:
+    - Capacidade finita diária (descontando feriados, férias, ausências e plano já existente)
+    - Prioridade da SO (1-Urgente, 2-Normal, 3-Baixa)
+    - Dependência por Etapa (ordem_execucao: iguais = paralelas; maior = aguarda etapa anterior)
+    - Limite físico de operadores simultâneos (max_ops) com afinidade de operador
+    """
+    if df_wos_alvo.empty or df_colabs.empty:
+        return pd.DataFrame(), ["Nenhuma WO pendente ou colaborador ativo encontrado."]
+
+    # 1. Cache rápido de carga diária por data
+    params_list = []
+    for _, r in df_params_jornada.iterrows():
+        params_list.append((
+            str(r['data_inicio']),
+            None if pd.isna(r['data_fim']) or str(r['data_fim']).strip() == '' else str(r['data_fim']),
+            float(r['carga_seg_qui']),
+            float(r['carga_sexta'])
+        ))
+
+    def get_cap_dia(d):
+        if d.weekday() >= 5:
+            return 0.0
+        d_iso = d.strftime("%Y-%m-%d")
+        if d_iso in feriados_set:
+            return 0.0
+        for d_ini, d_fim, c_sq, c_sx in params_list:
+            if d_ini <= d_iso and (d_fim is None or d_fim >= d_iso):
+                return c_sq if d.weekday() <= 3 else c_sx
+        return 8.17 if d.weekday() <= 3 else 6.25
+
+    # 2. Mapa de ocupação atual: ocupacao[(matricula, data_iso)] = horas_ocupadas
+    ocupacao = {}
+    carga_total_op = {}
+
+    if not df_plan_existente.empty:
+        for _, r in df_plan_existente.iterrows():
+            m = str(r['matricula']).strip()
+            dt_iso = str(r['data_planejada']).strip()
+            h = float(r['horas_planejadas'] or 0.0)
+            ocupacao[(m, dt_iso)] = ocupacao.get((m, dt_iso), 0.0) + h
+            carga_total_op[m] = carga_total_op.get(m, 0.0) + h
+
+    for (m, dt_iso), h_aus in ausencias_dict.items():
+        ocupacao[(m, dt_iso)] = ocupacao.get((m, dt_iso), 0.0) + float(h_aus or 0.0)
+
+    # 3. Preparação dos colaboradores por linha
+    df_c = df_colabs.copy()
+    df_c['matricula'] = df_c['matricula'].astype(str).str.strip()
+    df_c['linha_norm'] = df_c['linha'].fillna("").astype(str).str.strip()
+    df_c['d_adm'] = pd.to_datetime(df_c['data_admissao'], errors='coerce').dt.date.fillna(date.min)
+
+    # 4. Ordenação das WOs: agrupa por prioridade/data da SO e depois por etapa (ordem_execucao)
+    df_w = df_wos_alvo.copy()
+    df_w['prioridade'] = pd.to_numeric(df_w['prioridade'], errors='coerce').fillna(2).astype(int)
+    df_w['ordem_execucao'] = pd.to_numeric(df_w['ordem_execucao'], errors='coerce').fillna(1).astype(int)
+    df_w['max_ops'] = pd.to_numeric(df_w['max_ops'], errors='coerce').fillna(1).astype(int).clip(lower=1)
+    df_w['horas_vendidas'] = pd.to_numeric(df_w['horas_vendidas'], errors='coerce').fillna(0.0)
+    df_w['dt_prev'] = pd.to_datetime(df_w['data_inicio_prevista'], errors='coerce').dt.date.fillna(date.today())
+
+    so_rank = df_w.groupby('so').agg(
+        so_prio=('prioridade', 'min'),
+        so_dt=('dt_prev', 'min')
+    ).reset_index()
+    df_w = pd.merge(df_w, so_rank, on='so', how='left')
+    df_w = df_w.sort_values(by=['so_prio', 'so_dt', 'so', 'ordem_execucao', 'prioridade', 'wo']).reset_index(drop=True)
+
+    hoje = date.today()
+    alocacoes_novas = []
+    alertas = []
+    fim_etapa = {} # (so, ordem_execucao) -> maior data de término
+
+    def primeiro_dia_livre(mat, d_adm, dt_inicio):
+        for offset in range(horizonte_dias):
+            d = dt_inicio + timedelta(days=offset)
+            if d < d_adm or (mat, d) in ferias_set:
+                continue
+            cap = get_cap_dia(d)
+            if cap <= 0.05:
+                continue
+            usado = ocupacao.get((mat, d.strftime("%Y-%m-%d")), 0.0)
+            if (cap - usado) > 0.25:
+                return d
+        return dt_inicio + timedelta(days=horizonte_dias)
+
+    # 5. Loop principal de alocação
+    for _, wo_row in df_w.iterrows():
+        so_id = str(wo_row['so']).strip()
+        wo_id = str(wo_row['wo']).strip()
+        linha_wo = str(wo_row['linha'] or "").strip()
+        ordem = int(wo_row['ordem_execucao'])
+        max_ops = int(wo_row['max_ops'])
+        horas_base = float(wo_row['horas_vendidas'])
+
+        if horas_base <= 0:
+            alertas.append(f"⚠️ WO {wo_id} (SO {so_id}) ignorada: horas vendidas zeradas.")
+            continue
+
+        horas_totais = round(horas_base * (1.0 + fator_seguranca_pct / 100.0), 2)
+
+        # Data mínima: respeita início previsto, hoje e término da etapa anterior da mesma SO
+        dt_min = max(wo_row['dt_prev'], hoje)
+        if ordem > 1:
+            etapas_ant = [dt_f for (s, o), dt_f in fim_etapa.items() if s == so_id and o < ordem]
+            if etapas_ant:
+                dt_min = max(dt_min, max(etapas_ant) + timedelta(days=1))
+
+        # Filtra operadores da linha
+        ops_linha = df_c[df_c['linha_norm'] == linha_wo]
+        if ops_linha.empty:
+            alertas.append(f"❌ WO {wo_id} (SO {so_id}): nenhum colaborador ativo na linha '{linha_wo}'.")
+            continue
+
+        # Escolhe os operadores livres mais cedo (balanceando carga)
+        candidatos = []
+        for _, op in ops_linha.iterrows():
+            m = op['matricula']
+            d_livre = primeiro_dia_livre(m, op['d_adm'], dt_min)
+            candidatos.append((d_livre, carga_total_op.get(m, 0.0), m, op['nome'], op['d_adm']))
+
+        candidatos.sort(key=lambda x: (x[0], x[1]))
+        qtd_ops = min(max_ops, len(candidatos))
+        escolhidos = candidatos[:qtd_ops]
+
+        horas_por_op = round(horas_totais / qtd_ops, 2)
+        maior_data_wo = dt_min
+
+        for _, _, mat_op, nome_op, d_adm_op in escolhidos:
+            horas_rest = horas_por_op
+            d_loop = dt_min
+            passos = 0
+
+            while horas_rest > 0.01 and passos < horizonte_dias:
+                passos += 1
+                d_iso = d_loop.strftime("%Y-%m-%d")
+
+                if d_loop < d_adm_op or (mat_op, d_loop) in ferias_set:
+                    d_loop += timedelta(days=1)
+                    continue
+
+                cap = get_cap_dia(d_loop)
+                if cap <= 0.05:
+                    d_loop += timedelta(days=1)
+                    continue
+
+                usado = ocupacao.get((mat_op, d_iso), 0.0)
+                livre = round(cap - usado, 2)
+
+                if livre > 0.05:
+                    alocar = round(min(livre, horas_rest), 2)
+                    alocacoes_novas.append({
+                        'data_planejada': d_iso,
+                        'matricula': mat_op,
+                        'operador': nome_op,
+                        'linha': linha_wo,
+                        'so': so_id,
+                        'customer': wo_row.get('customer', ''),
+                        'wo': wo_id,
+                        'product_name': wo_row.get('product_name', ''),
+                        'unidade': 'Geral',
+                        'ordem_execucao': ordem,
+                        'prioridade': int(wo_row['prioridade']),
+                        'horas_planejadas': alocar
+                    })
+                    ocupacao[(mat_op, d_iso)] = round(usado + alocar, 2)
+                    carga_total_op[mat_op] = round(carga_total_op.get(mat_op, 0.0) + alocar, 2)
+                    horas_rest = round(horas_rest - alocar, 2)
+                    if d_loop > maior_data_wo:
+                        maior_data_wo = d_loop
+
+                d_loop += timedelta(days=1)
+
+            if horas_rest > 0.05:
+                alertas.append(f"⚠️ WO {wo_id} ({nome_op}): faltou capacidade no horizonte de {horizonte_dias} dias ({horas_rest:.2f}h não alocadas).")
+
+        # Atualiza o fim da etapa para liberar etapas dependentes
+        chave_etapa = (so_id, ordem)
+        if chave_etapa not in fim_etapa or maior_data_wo > fim_etapa[chave_etapa]:
+            fim_etapa[chave_etapa] = maior_data_wo
+
+    return pd.DataFrame(alocacoes_novas), alertas
 
 # ==========================================
 # 4. SIDEBAR OPERACIONAL
@@ -2020,217 +2215,401 @@ elif menu_selecionado == "📅 Planejamento de Carga":
     st.markdown("## 📅 Planejamento de Carga de Máquina e Operador")
     
     if user_role != "viewer":
-        col_plan1, col_plan2 = st.columns(2)
-        with col_plan1:
-            with st.container(border=True):
-                st.markdown("### ➕ Planejamento Preditivo (MRP)")
-                
-                df_wo_ativas = pd.read_sql_query("SELECT so, wo, linha, customer, product_name, qtde, horas_vendidas FROM projetos WHERE UPPER(TRIM(status_producao)) != 'FINALIZADO' OR status_producao IS NULL", engine)
-                df_planejados = pd.read_sql_query("SELECT DISTINCT wo FROM planejamento", engine)
-                wos_planejadas = df_planejados['wo'].tolist()
-                
-                df_pendentes = df_wo_ativas[~df_wo_ativas['wo'].isin(wos_planejadas)]
-                
-                if df_pendentes.empty:
-                    st.info("🎉 Todas as Ordens de Produção ativas já possuem planejamento!")
-                else:
-                    df_so_cust = df_pendentes[['so', 'customer']].drop_duplicates()
-                    lista_so_plan = ["- Selecione -"] + sorted([f"{r['so']} - {r['customer'] if pd.notna(r['customer']) else 'Desconhecido'}" for _, r in df_so_cust.iterrows()])
-                    so_sel_full = st.selectbox("1. Selecione o Projeto (SO)", lista_so_plan, key="so_sel_mrp")
-                    
-                    if so_sel_full != "- Selecione -":
-                        so_sel_plan = so_sel_full.split(" - ")[0].strip()
-                        df_wo_filtradas = df_pendentes[df_pendentes['so'] == so_sel_plan]
-                        lista_wos = ["- Selecione -"] + [f"{r['wo']} - {r['product_name'] if pd.notna(r['product_name']) else 'Desconhecido'}" for _, r in df_wo_filtradas.iterrows()]
-                        
-                        wo_sel_full = st.selectbox("2. Ordem de Produção (WO Sem Planejamento)", lista_wos, key="wo_sel_mrp_wo")
-                        
-                        if wo_sel_full != "- Selecione -":
-                            wo_clean = str(wo_sel_full.split(" - ")[0]).strip()
-                            filtro_wo_plan = df_wo_filtradas[df_wo_filtradas['wo'].astype(str).str.strip() == wo_clean]
-                            
-                            if not filtro_wo_plan.empty:
-                                wo_data = filtro_wo_plan.iloc[0]
-                                st.info(f"⚙️ **Linha:** {wo_data['linha']} | 👤 **Cliente:** {wo_data['customer']}")
+        tab_aps_auto, tab_aps_manual = st.tabs(["🤖 Alocação Automática (APS)", "✋ Alocação Manual & Limpeza"])
 
-                                qtde_wo = int(wo_data['qtde']) if pd.notna(wo_data['qtde']) else 1
-                                lista_unidades_plan = ["Geral"] + [f"Unidade {i}" for i in range(1, qtde_wo + 1)] if qtde_wo > 0 else ["Geral"]
+        with tab_aps_auto:
+            st.write("Selecione os projetos (SOs) pendentes para o sistema alocar automaticamente os operadores respeitando etapas, prioridades e capacidade finita.")
+
+            df_wos_pend_auto = pd.read_sql_query("""
+                SELECT so, wo, linha, customer, product_name, qtde, horas_vendidas,
+                       data_inicio_prevista, COALESCE(ordem_execucao, 1) as ordem_execucao,
+                       COALESCE(prioridade, 2) as prioridade, COALESCE(max_ops, 1) as max_ops
+                FROM projetos
+                WHERE (UPPER(TRIM(status_producao)) != 'FINALIZADO' OR status_producao IS NULL)
+            """, engine)
+            df_plan_atual_db = pd.read_sql_query("SELECT data_planejada, matricula, so, wo, unidade, horas_planejadas FROM planejamento", engine)
+            wos_ja_plan_set = set(df_plan_atual_db['wo'].astype(str).str.strip().tolist()) if not df_plan_atual_db.empty else set()
+
+            df_wos_pend_auto = df_wos_pend_auto[~df_wos_pend_auto['wo'].astype(str).str.strip().isin(wos_ja_plan_set)].copy()
+
+            if df_wos_pend_auto.empty:
+                st.info("🎉 Todas as Ordens de Produção ativas já estão alocadas no cronograma!")
+            else:
+                sos_pend_df = df_wos_pend_auto[['so', 'customer']].drop_duplicates()
+                opcoes_sos_auto = sorted([
+                    f"{r['so']} - {r['customer'] if pd.notna(r['customer']) else 'Sem Cliente'}"
+                    for _, r in sos_pend_df.iterrows()
+                ])
+
+                c_a1, c_a2, c_a3 = st.columns([2, 1, 1])
+                sos_sel_auto = c_a1.multiselect(
+                    "Projetos (SOs) para Alocar Automaticamente:",
+                    options=opcoes_sos_auto,
+                    default=opcoes_sos_auto,
+                    key="ms_sos_aps_auto"
+                )
+                fator_seg_auto = c_a2.slider("Margem de Segurança (%):", 0, 50, 10, 5, key="sl_fator_aps_auto")
+                horizonte_auto = c_a3.number_input("Horizonte Máx. (dias):", min_value=30, max_value=365, value=180, step=30, key="ni_horiz_aps_auto")
+
+                if st.button("🚀 Gerar Prévia de Alocação Automática", type="primary", use_container_width=True, key="btn_rodar_aps_auto"):
+                    if not sos_sel_auto:
+                        st.warning("Selecione ao menos um projeto (SO).")
+                    else:
+                        with st.spinner("Calculando alocação por capacidade finita..."):
+                            sos_clean_list = [s.split(" - ")[0].strip() for s in sos_sel_auto]
+                            df_alvo_run = df_wos_pend_auto[df_wos_pend_auto['so'].isin(sos_clean_list)].copy()
+
+                            df_colabs_run = pd.read_sql_query(
+                                "SELECT matricula, nome, linha, data_admissao FROM colaboradores WHERE data_demissao IS NULL OR data_demissao = ''",
+                                engine
+                            )
+                            cursor.execute("SELECT data FROM feriados")
+                            feriados_run = {str(r[0]).strip() for r in cursor.fetchall()}
+
+                            df_ferias_run = pd.read_sql_query("SELECT matricula, data_inicio, data_fim FROM ferias_colaboradores", engine)
+                            ferias_run = set()
+                            for _, vf in df_ferias_run.iterrows():
+                                m_f = str(vf['matricula']).strip()
+                                try:
+                                    d1 = pd.to_datetime(vf['data_inicio']).date()
+                                    d2 = pd.to_datetime(vf['data_fim']).date()
+                                    for k_d in range((d2 - d1).days + 1):
+                                        ferias_run.add((m_f, d1 + timedelta(days=k_d)))
+                                except:
+                                    pass
+
+                            df_aus_run = pd.read_sql_query(
+                                "SELECT matricula, data_registro, SUM(horas_normais) as h_aus FROM apontamentos WHERE tipo IN ('Atestado / Justificada', 'Falta/Atraso') GROUP BY matricula, data_registro",
+                                engine
+                            )
+                            aus_run = {}
+                            for _, ra in df_aus_run.iterrows():
+                                try:
+                                    dt_a = pd.to_datetime(ra['data_registro'], format="%d/%m/%Y").strftime("%Y-%m-%d")
+                                    aus_run[(str(ra['matricula']).strip(), dt_a)] = float(ra['h_aus'] or 0.0)
+                                except:
+                                    pass
+
+                            df_params_run = pd.read_sql_query(
+                                "SELECT data_inicio, data_fim, carga_seg_qui, carga_sexta FROM parametros_jornada ORDER BY data_inicio DESC",
+                                engine
+                            )
+
+                            df_previa, alertas_aps = executar_motor_alocacao_automatica(
+                                df_wos_alvo=df_alvo_run,
+                                df_colabs=df_colabs_run,
+                                df_plan_existente=df_plan_atual_db,
+                                feriados_set=feriados_run,
+                                ferias_set=ferias_run,
+                                ausencias_dict=aus_run,
+                                df_params_jornada=df_params_run,
+                                fator_seguranca_pct=fator_seg_auto,
+                                horizonte_dias=int(horizonte_auto)
+                            )
+
+                            st.session_state['aps_previa_df'] = df_previa
+                            st.session_state['aps_previa_alertas'] = alertas_aps
+
+            # Exibição da prévia em memória (antes de gravar no banco)
+            if 'aps_previa_df' in st.session_state:
+                df_prev = st.session_state['aps_previa_df']
+                alertas_prev = st.session_state.get('aps_previa_alertas', [])
+
+                for al in alertas_prev:
+                    st.warning(al)
+
+                if not df_prev.empty:
+                    st.success(f"✔️ Prévia gerada em memória: **{len(df_prev['wo'].unique())} WOs** alocadas ({df_prev['horas_planejadas'].sum():.1f}h totais).")
+
+                    # Resumo por SO/WO/Etapa
+                    df_resumo_prev = df_prev.groupby(['so', 'wo', 'linha', 'ordem_execucao', 'operador'], as_index=False).agg(
+                        Inicio=('data_planejada', 'min'),
+                        Fim=('data_planejada', 'max'),
+                        Horas=('horas_planejadas', 'sum')
+                    ).sort_values(by=['so', 'ordem_execucao', 'Inicio'])
+
+                    df_resumo_view = padronizar_datas_para_tela(df_resumo_prev.copy(), ['Inicio', 'Fim']).rename(columns={
+                        'so': 'SO', 'wo': 'WO', 'linha': 'Linha', 'ordem_execucao': 'Etapa',
+                        'operador': 'Operador', 'Horas': 'Horas Alocadas'
+                    })
+                    st.dataframe(df_resumo_view, width="stretch", hide_index=True)
+
+                    # Gantt da Prévia
+                    df_g_prev = df_resumo_prev.copy()
+                    df_g_prev['start_dt'] = pd.to_datetime(df_g_prev['Inicio'])
+                    df_g_prev['end_dt'] = pd.to_datetime(df_g_prev['Fim']) + pd.Timedelta(hours=23, minutes=59)
+                    df_g_prev['Raia'] = "[" + df_g_prev['linha'] + "] " + df_g_prev['operador'].apply(lambda x: str(x).split()[0])
+
+                    fig_prev = px.timeline(
+                        df_g_prev, x_start="start_dt", x_end="end_dt", y="Raia", color="so",
+                        hover_data=['wo', 'ordem_execucao', 'Horas'],
+                        title="Prévia do Cronograma Automático (Ainda não gravado no banco)"
+                    )
+                    fig_prev.update_yaxes(autorange="reversed", title="")
+                    fig_prev.update_layout(height=max(320, len(df_g_prev['Raia'].unique()) * 36), margin=dict(t=40, b=20))
+                    st.plotly_chart(fig_prev, use_container_width=True, key="gantt_previa_aps")
+
+                    # Botões de Ação: Exportar Excel, Efetivar no Banco ou Descartar
+                    cb_aps1, cb_aps2, cb_aps3 = st.columns(3)
+
+                    output_aps = io.BytesIO()
+                    with pd.ExcelWriter(output_aps, engine='openpyxl') as writer:
+                        df_resumo_view.to_excel(writer, index=False, sheet_name='Resumo_Alocacao')
+                        df_det_aps = padronizar_datas_para_tela(df_prev.copy(), ['data_planejada']).rename(columns={
+                            'data_planejada': 'Data', 'matricula': 'Matrícula', 'operador': 'Operador',
+                            'linha': 'Linha', 'so': 'SO', 'customer': 'Cliente', 'wo': 'WO',
+                            'product_name': 'Produto', 'ordem_execucao': 'Etapa', 'horas_planejadas': 'Horas'
+                        })
+                        df_det_aps[['Data', 'Linha', 'Matrícula', 'Operador', 'SO', 'Cliente', 'WO', 'Produto', 'Etapa', 'Horas']].to_excel(
+                            writer, index=False, sheet_name='Detalhado_Diario'
+                        )
+                        for s_name in writer.sheets:
+                            ws = writer.sheets[s_name]
+                            for col in ws.columns:
+                                max_len = max(len(str(c.value or "")) for c in col)
+                                ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 45)
+
+                    cb_aps1.download_button(
+                        label="📥 Baixar Prévia em Excel (.xlsx)",
+                        data=output_aps.getvalue(),
+                        file_name=f"Planejamento_Automatico_{date.today().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                        key="dl_previa_aps_xlsx"
+                    )
+
+                    if cb_aps2.button("💾 Efetivar Plano no Banco", type="primary", use_container_width=True, key="btn_salvar_aps_db"):
+                        for _, r_aloc in df_prev.iterrows():
+                            cursor.execute(
+                                "INSERT INTO planejamento (data_planejada, matricula, so, wo, unidade, horas_planejadas) VALUES (%s,%s,%s,%s,%s,%s)",
+                                (r_aloc['data_planejada'], r_aloc['matricula'], r_aloc['so'], r_aloc['wo'], r_aloc['unidade'], float(r_aloc['horas_planejadas'])),
+                                prepare=False
+                            )
+                        conn.commit()
+                        st.session_state.pop('aps_previa_df', None)
+                        st.session_state.pop('aps_previa_alertas', None)
+                        st.success("✔️ Plano automático gravado com sucesso no banco de dados!")
+                        time_sys.sleep(1.5)
+                        st.rerun()
+
+                    if cb_aps3.button("🗑️ Descartar Prévia", use_container_width=True, key="btn_descartar_aps"):
+                        st.session_state.pop('aps_previa_df', None)
+                        st.session_state.pop('aps_previa_alertas', None)
+                        st.rerun()
+
+        with tab_aps_manual:
+            col_plan1, col_plan2 = st.columns(2)
+            
+            with col_plan1:
+                with st.container(border=True):
+                    st.markdown("### ➕ Planejamento Preditivo (MRP)")
+                    
+                    df_wo_ativas = pd.read_sql_query("SELECT so, wo, linha, customer, product_name, qtde, horas_vendidas FROM projetos WHERE UPPER(TRIM(status_producao)) != 'FINALIZADO' OR status_producao IS NULL", engine)
+                    df_planejados = pd.read_sql_query("SELECT DISTINCT wo FROM planejamento", engine)
+                    wos_planejadas = df_planejados['wo'].tolist()
+                    
+                    df_pendentes = df_wo_ativas[~df_wo_ativas['wo'].isin(wos_planejadas)]
+                    
+                    if df_pendentes.empty:
+                        st.info("🎉 Todas as Ordens de Produção ativas já possuem planejamento!")
+                    else:
+                        df_so_cust = df_pendentes[['so', 'customer']].drop_duplicates()
+                        lista_so_plan = ["- Selecione -"] + sorted([f"{r['so']} - {r['customer'] if pd.notna(r['customer']) else 'Desconhecido'}" for _, r in df_so_cust.iterrows()])
+                        so_sel_full = st.selectbox("1. Selecione o Projeto (SO)", lista_so_plan, key="so_sel_mrp")
+                        
+                        if so_sel_full != "- Selecione -":
+                            so_sel_plan = so_sel_full.split(" - ")[0].strip()
+                            df_wo_filtradas = df_pendentes[df_pendentes['so'] == so_sel_plan]
+                            lista_wos = ["- Selecione -"] + [f"{r['wo']} - {r['product_name'] if pd.notna(r['product_name']) else 'Desconhecido'}" for _, r in df_wo_filtradas.iterrows()]
+                            
+                            wo_sel_full = st.selectbox("2. Ordem de Produção (WO Sem Planejamento)", lista_wos, key="wo_sel_mrp_wo")
+                            
+                            if wo_sel_full != "- Selecione -":
+                                wo_clean = str(wo_sel_full.split(" - ")[0]).strip()
+                                filtro_wo_plan = df_wo_filtradas[df_wo_filtradas['wo'].astype(str).str.strip() == wo_clean]
                                 
-                                # --- CHAVES (KEYS) ADICIONADAS PARA IMPEDIR A QUEBRA DAS ABAS ---
-                                unidade_plan_sel = st.selectbox("3. Unidade a Planejar", lista_unidades_plan, key="und_plan_sel_mrp")
+                                if not filtro_wo_plan.empty:
+                                    wo_data = filtro_wo_plan.iloc[0]
+                                    st.info(f"⚙️ **Linha:** {wo_data['linha']} | 👤 **Cliente:** {wo_data['customer']}")
 
-                                horas_bd = float(wo_data['horas_vendidas']) if pd.notna(wo_data['horas_vendidas']) and wo_data['horas_vendidas'] > 0 else 8.0
-                                horas_base = st.number_input("4. Horas Estimadas (Base)", min_value=0.5, step=0.5, value=horas_bd, key="hr_base_sel_mrp")
-                                fator_seguranca = st.slider("5. Fator de Segurança (%)", min_value=0, max_value=50, value=10, step=5, key="fat_seg_sel_mrp")
-
-                                horas_totais_com_fator = round(horas_base * (1 + (fator_seguranca / 100.0)), 2)
-                                st.markdown(f"Horas Totais a Alocar (com margem): <span style='color:#004a99; font-weight:bold; font-size:18px;'>{horas_totais_com_fator}h</span>", unsafe_allow_html=True)
-
-                                linha_wo = wo_data['linha']
-                                if pd.notna(linha_wo) and str(linha_wo).lower() != "nan" and str(linha_wo) != "None" and str(linha_wo).strip() != "":
-                                    df_colab_plan = pd.read_sql_query("SELECT matricula, nome FROM colaboradores WHERE (data_demissao IS NULL OR data_demissao = '') AND linha = %(linha)s", engine, params={"linha": str(linha_wo)})
-                                else:
-                                    df_colab_plan = pd.read_sql_query("SELECT matricula, nome FROM colaboradores WHERE data_demissao IS NULL OR data_demissao = ''", engine)
-
-                                if df_colab_plan.empty:
-                                    st.warning(f"Nenhum colaborador encontrado para a linha '{linha_wo}'.")
-                                    lista_ops = []
-                                else:
-                                    lista_ops = [f"{r['matricula']} - {r['nome']}" for _, r in df_colab_plan.iterrows()]
-
-                                ops_selecionados = st.multiselect("5. Operador(es)", lista_ops, key="ops_sel_mrp_mult")
-
-                                data_referencia = st.date_input("6. Data de Referência (Início ou Entrega)", date.today() + timedelta(days=7), format="DD/MM/YYYY", key="dt_ref_mrp_input")
-
-                                alerta_duplicidade = False
-                                ja_planejado = pd.read_sql_query("SELECT DISTINCT c.nome FROM planejamento p JOIN colaboradores c ON p.matricula = c.matricula WHERE p.wo = %(wo)s AND p.unidade = %(und)s", engine, params={"wo": wo_clean, "und": unidade_plan_sel})
-                                if not ja_planejado.empty:
-                                    nomes_ja = ", ".join(ja_planejado['nome'].tolist())
-                                    st.warning(f"⚠️ Atenção: A {unidade_plan_sel} desta WO já possui planejamento para: {nomes_ja}. Utilize o Replanejamento ao lado para limpar antes de prosseguir se desejar refazer.")
-                                    alerta_duplicidade = True
+                                    qtde_wo = int(wo_data['qtde']) if pd.notna(wo_data['qtde']) else 1
+                                    lista_unidades_plan = ["Geral"] + [f"Unidade {i}" for i in range(1, qtde_wo + 1)] if qtde_wo > 0 else ["Geral"]
                                     
-                                col_b1, col_b2 = st.columns(2)
-                                btn_reverso = col_b1.button("⏪ Planejar P/ Trás (Reverso)", type="primary", width="stretch", help="A data escolhida acima será o prazo final.")
-                                btn_direto = col_b2.button("⏩ Planejar P/ Frente (Direto)", type="primary", width="stretch", help="A data escolhida acima será o dia de início.")
+                                    # --- CHAVES (KEYS) ADICIONADAS PARA IMPEDIR A QUEBRA DAS ABAS ---
+                                    unidade_plan_sel = st.selectbox("3. Unidade a Planejar", lista_unidades_plan, key="und_plan_sel_mrp")
 
-                                if btn_reverso or btn_direto:
-                                    if not ops_selecionados:
-                                        st.error("❌ Selecione pelo menos um operador.")
-                                    elif alerta_duplicidade:
-                                        st.error("❌ Limpe o planejamento antigo desta WO/Unidade antes de refazer a alocação.")
+                                    horas_bd = float(wo_data['horas_vendidas']) if pd.notna(wo_data['horas_vendidas']) and wo_data['horas_vendidas'] > 0 else 8.0
+                                    horas_base = st.number_input("4. Horas Estimadas (Base)", min_value=0.5, step=0.5, value=horas_bd, key="hr_base_sel_mrp")
+                                    fator_seguranca = st.slider("5. Fator de Segurança (%)", min_value=0, max_value=50, value=10, step=5, key="fat_seg_sel_mrp")
+
+                                    horas_totais_com_fator = round(horas_base * (1 + (fator_seguranca / 100.0)), 2)
+                                    st.markdown(f"Horas Totais a Alocar (com margem): <span style='color:#004a99; font-weight:bold; font-size:18px;'>{horas_totais_com_fator}h</span>", unsafe_allow_html=True)
+
+                                    linha_wo = wo_data['linha']
+                                    if pd.notna(linha_wo) and str(linha_wo).lower() != "nan" and str(linha_wo) != "None" and str(linha_wo).strip() != "":
+                                        df_colab_plan = pd.read_sql_query("SELECT matricula, nome FROM colaboradores WHERE (data_demissao IS NULL OR data_demissao = '') AND linha = %(linha)s", engine, params={"linha": str(linha_wo)})
                                     else:
-                                        passo_dias = -1 if btn_reverso else 1
-                                        nome_estrategia = "Reverso" if btn_reverso else "Direto"
+                                        df_colab_plan = pd.read_sql_query("SELECT matricula, nome FROM colaboradores WHERE data_demissao IS NULL OR data_demissao = ''", engine)
+
+                                    if df_colab_plan.empty:
+                                        st.warning(f"Nenhum colaborador encontrado para a linha '{linha_wo}'.")
+                                        lista_ops = []
+                                    else:
+                                        lista_ops = [f"{r['matricula']} - {r['nome']}" for _, r in df_colab_plan.iterrows()]
+
+                                    ops_selecionados = st.multiselect("5. Operador(es)", lista_ops, key="ops_sel_mrp_mult")
+
+                                    data_referencia = st.date_input("6. Data de Referência (Início ou Entrega)", date.today() + timedelta(days=7), format="DD/MM/YYYY", key="dt_ref_mrp_input")
+
+                                    alerta_duplicidade = False
+                                    ja_planejado = pd.read_sql_query("SELECT DISTINCT c.nome FROM planejamento p JOIN colaboradores c ON p.matricula = c.matricula WHERE p.wo = %(wo)s AND p.unidade = %(und)s", engine, params={"wo": wo_clean, "und": unidade_plan_sel})
+                                    if not ja_planejado.empty:
+                                        nomes_ja = ", ".join(ja_planejado['nome'].tolist())
+                                        st.warning(f"⚠️ Atenção: A {unidade_plan_sel} desta WO já possui planejamento para: {nomes_ja}. Utilize o Replanejamento ao lado para limpar antes de prosseguir se desejar refazer.")
+                                        alerta_duplicidade = True
                                         
-                                        so_plan = so_sel_plan
-                                        horas_por_op = horas_totais_com_fator / len(ops_selecionados)
-                                        
-                                        alocacoes_temp = []
-                                        datas_protegidas_alerta = []
-                                        
-                                        for op in ops_selecionados:
-                                            mat_plan = op.split(" - ")[0]
-                                            nome_op = op.split(" - ")[1]
-                                            horas_restantes = horas_por_op
-                                            data_atual_loop = data_referencia
+                                    col_b1, col_b2 = st.columns(2)
+                                    btn_reverso = col_b1.button("⏪ Planejar P/ Trás (Reverso)", type="primary", width="stretch", help="A data escolhida acima será o prazo final.")
+                                    btn_direto = col_b2.button("⏩ Planejar P/ Frente (Direto)", type="primary", width="stretch", help="A data escolhida acima será o dia de início.")
+
+                                    if btn_reverso or btn_direto:
+                                        if not ops_selecionados:
+                                            st.error("❌ Selecione pelo menos um operador.")
+                                        elif alerta_duplicidade:
+                                            st.error("❌ Limpe o planejamento antigo desta WO/Unidade antes de refazer a alocação.")
+                                        else:
+                                            passo_dias = -1 if btn_reverso else 1
+                                            nome_estrategia = "Reverso" if btn_reverso else "Direto"
                                             
-                                            loop_seguro = 0 
-                                            while horas_restantes > 0.01 and loop_seguro < 365:
-                                                loop_seguro += 1
+                                            so_plan = so_sel_plan
+                                            horas_por_op = horas_totais_com_fator / len(ops_selecionados)
+                                            
+                                            alocacoes_temp = []
+                                            datas_protegidas_alerta = []
+                                            
+                                            for op in ops_selecionados:
+                                                mat_plan = op.split(" - ")[0]
+                                                nome_op = op.split(" - ")[1]
+                                                horas_restantes = horas_por_op
+                                                data_atual_loop = data_referencia
                                                 
-                                                data_iso_loop = data_atual_loop.strftime("%Y-%m-%d")
-                                                data_br_loop = data_atual_loop.strftime("%d/%m/%Y")
-                                                
-                                                cursor.execute("SELECT 1 FROM feriados WHERE data = %s", (data_iso_loop,))
-                                                is_100 = cursor.fetchone() or data_atual_loop.weekday() >= 5
-                                                
-                                                cursor.execute("SELECT 1 FROM ferias_colaboradores WHERE matricula = %s AND %s BETWEEN data_inicio AND data_fim", (mat_plan, data_iso_loop))
-                                                em_ferias = cursor.fetchone()
-                                                
-                                                if is_100 or em_ferias: 
-                                                    data_atual_loop += timedelta(days=passo_dias) 
-                                                    continue
-                                                
-                                                cursor.execute("SELECT SUM(horas_normais) FROM apontamentos WHERE matricula = %s AND data_registro = %s AND tipo IN ('Atestado / Justificada', 'Falta/Atraso')", (mat_plan, data_br_loop))
-                                                res = cursor.fetchone()
-                                                ausencia_agendada = float(res[0]) if res and res[0] else 0.0
-                                                
-                                                cursor.execute("SELECT COUNT(*) FROM planejamento WHERE matricula = %s AND data_planejada = %s AND wo != %s", (mat_plan, data_iso_loop, wo_clean))
-                                                ja_ocupado_dia = cursor.fetchone()[0]
-                                                
-                                                if ja_ocupado_dia > 0:
-                                                    datas_protegidas_alerta.append(f"{nome_op} ({data_br_loop})")
-                                                    data_atual_loop += timedelta(days=passo_dias)
-                                                    continue
+                                                loop_seguro = 0 
+                                                while horas_restantes > 0.01 and loop_seguro < 365:
+                                                    loop_seguro += 1
                                                     
-                                                c_sq, c_sx, _, _ = obter_parametros_dia(conn, data_atual_loop)
-                                                cap_dia = c_sq if data_atual_loop.weekday() <= 3 else c_sx
-                                                
-                                                cap_dia -= ausencia_agendada
-                                                
-                                                if cap_dia <= 0.05:
-                                                    data_atual_loop += timedelta(days=passo_dias) 
-                                                    continue
-                                                
-                                                cursor.execute("SELECT SUM(horas_planejadas) FROM planejamento WHERE matricula = %s AND data_planejada = %s AND wo = %s", (mat_plan, data_iso_loop, wo_clean))
-                                                res_ja_plan = cursor.fetchone()
-                                                ja_plan_mesmo_projeto = float(res_ja_plan[0]) if res_ja_plan and res_ja_plan[0] else 0.0
-                                                
-                                                cap_disponivel = cap_dia - ja_plan_mesmo_projeto
-                                                
-                                                if cap_disponivel <= 0:
-                                                    data_atual_loop += timedelta(days=passo_dias) 
-                                                    continue
+                                                    data_iso_loop = data_atual_loop.strftime("%Y-%m-%d")
+                                                    data_br_loop = data_atual_loop.strftime("%d/%m/%Y")
                                                     
-                                                alocar_agora = min(cap_disponivel, horas_restantes)
-                                                alocar_agora = round(alocar_agora, 2)
-                                                
-                                                alocacoes_temp.append((data_iso_loop, mat_plan, so_plan, wo_clean, unidade_plan_sel, alocar_agora))
-                                                horas_restantes -= alocar_agora
-                                                
-                                                if horas_restantes > 0.01:
-                                                    data_atual_loop += timedelta(days=passo_dias) 
+                                                    cursor.execute("SELECT 1 FROM feriados WHERE data = %s", (data_iso_loop,))
+                                                    is_100 = cursor.fetchone() or data_atual_loop.weekday() >= 5
                                                     
-                                        for aloc in alocacoes_temp:
-                                            cursor.execute("INSERT INTO planejamento (data_planejada, matricula, so, wo, unidade, horas_planejadas) VALUES (%s,%s,%s,%s,%s,%s)", aloc)
-                                        conn.commit()
-                                        
-                                        st.success(f"✔️ Planejamento {nome_estrategia} gravado com sucesso!")
-                                        if datas_protegidas_alerta:
-                                            st.info(f"⚠️ **Alerta de Proteção PCP:** O sistema realocou a produção desviando das datas já ocupadas ou com ausências médicas de: {', '.join(set(datas_protegidas_alerta))}")
-                                        
-                                        time_sys.sleep(2.0)
-                                        st.rerun()
-                            else:
-                                st.error("❌ Ordem não encontrada na base de dados.")
+                                                    cursor.execute("SELECT 1 FROM ferias_colaboradores WHERE matricula = %s AND %s BETWEEN data_inicio AND data_fim", (mat_plan, data_iso_loop))
+                                                    em_ferias = cursor.fetchone()
+                                                    
+                                                    if is_100 or em_ferias: 
+                                                        data_atual_loop += timedelta(days=passo_dias) 
+                                                        continue
+                                                    
+                                                    cursor.execute("SELECT SUM(horas_normais) FROM apontamentos WHERE matricula = %s AND data_registro = %s AND tipo IN ('Atestado / Justificada', 'Falta/Atraso')", (mat_plan, data_br_loop))
+                                                    res = cursor.fetchone()
+                                                    ausencia_agendada = float(res[0]) if res and res[0] else 0.0
+                                                    
+                                                    cursor.execute("SELECT COUNT(*) FROM planejamento WHERE matricula = %s AND data_planejada = %s AND wo != %s", (mat_plan, data_iso_loop, wo_clean))
+                                                    ja_ocupado_dia = cursor.fetchone()[0]
+                                                    
+                                                    if ja_ocupado_dia > 0:
+                                                        datas_protegidas_alerta.append(f"{nome_op} ({data_br_loop})")
+                                                        data_atual_loop += timedelta(days=passo_dias)
+                                                        continue
+                                                        
+                                                    c_sq, c_sx, _, _ = obter_parametros_dia(conn, data_atual_loop)
+                                                    cap_dia = c_sq if data_atual_loop.weekday() <= 3 else c_sx
+                                                    
+                                                    cap_dia -= ausencia_agendada
+                                                    
+                                                    if cap_dia <= 0.05:
+                                                        data_atual_loop += timedelta(days=passo_dias) 
+                                                        continue
+                                                    
+                                                    cursor.execute("SELECT SUM(horas_planejadas) FROM planejamento WHERE matricula = %s AND data_planejada = %s AND wo = %s", (mat_plan, data_iso_loop, wo_clean))
+                                                    res_ja_plan = cursor.fetchone()
+                                                    ja_plan_mesmo_projeto = float(res_ja_plan[0]) if res_ja_plan and res_ja_plan[0] else 0.0
+                                                    
+                                                    cap_disponivel = cap_dia - ja_plan_mesmo_projeto
+                                                    
+                                                    if cap_disponivel <= 0:
+                                                        data_atual_loop += timedelta(days=passo_dias) 
+                                                        continue
+                                                        
+                                                    alocar_agora = min(cap_disponivel, horas_restantes)
+                                                    alocar_agora = round(alocar_agora, 2)
+                                                    
+                                                    alocacoes_temp.append((data_iso_loop, mat_plan, so_plan, wo_clean, unidade_plan_sel, alocar_agora))
+                                                    horas_restantes -= alocar_agora
+                                                    
+                                                    if horas_restantes > 0.01:
+                                                        data_atual_loop += timedelta(days=passo_dias) 
+                                                        
+                                            for aloc in alocacoes_temp:
+                                                cursor.execute("INSERT INTO planejamento (data_planejada, matricula, so, wo, unidade, horas_planejadas) VALUES (%s,%s,%s,%s,%s,%s)", aloc)
+                                            conn.commit()
+                                            
+                                            st.success(f"✔️ Planejamento {nome_estrategia} gravado com sucesso!")
+                                            if datas_protegidas_alerta:
+                                                st.info(f"⚠️ **Alerta de Proteção PCP:** O sistema realocou a produção desviando das datas já ocupadas ou com ausências médicas de: {', '.join(set(datas_protegidas_alerta))}")
+                                            
+                                            time_sys.sleep(2.0)
+                                            st.rerun()
+                                else:
+                                    st.error("❌ Ordem não encontrada na base de dados.")
 
-        with col_plan2:
-            with st.expander("🔄 Replanejamento / Limpar Alocação", expanded=True):
-                wos_com_plano = pd.read_sql_query("""
-                    SELECT DISTINCT pl.so, pl.wo, pl.unidade, p.product_name, p.customer
-                    FROM planejamento pl
-                    LEFT JOIN projetos p ON pl.wo = p.wo
-                    WHERE UPPER(TRIM(p.status_producao)) != 'FINALIZADO' OR p.status_producao IS NULL
-                """, engine)
-                
-                if not wos_com_plano.empty:
-                    df_so_cust_rep = wos_com_plano[['so', 'customer']].drop_duplicates()
-                    lista_sos_replan = ["- Selecione -"] + sorted([f"{r['so']} - {r['customer'] if pd.notna(r['customer']) else 'Desconhecido'}" for _, r in df_so_cust_rep.iterrows()])
-                    so_replan_full = st.selectbox("1. Selecione o Projeto (SO):", lista_sos_replan, key="so_replan_del")
+            with col_plan2:
+                with st.expander("🔄 Replanejamento / Limpar Alocação", expanded=True):
+                    wos_com_plano = pd.read_sql_query("""
+                        SELECT DISTINCT pl.so, pl.wo, pl.unidade, p.product_name, p.customer
+                        FROM planejamento pl
+                        LEFT JOIN projetos p ON pl.wo = p.wo
+                        WHERE UPPER(TRIM(p.status_producao)) != 'FINALIZADO' OR p.status_producao IS NULL
+                    """, engine)
                     
-                    if so_replan_full != "- Selecione -":
-                        so_replan = so_replan_full.split(" - ")[0].strip()
+                    if not wos_com_plano.empty:
+                        df_so_cust_rep = wos_com_plano[['so', 'customer']].drop_duplicates()
+                        lista_sos_replan = ["- Selecione -"] + sorted([f"{r['so']} - {r['customer'] if pd.notna(r['customer']) else 'Desconhecido'}" for _, r in df_so_cust_rep.iterrows()])
+                        so_replan_full = st.selectbox("1. Selecione o Projeto (SO):", lista_sos_replan, key="so_replan_del")
                         
-                        # --- NOVO: Botão para limpar a SO inteira de uma vez ---
-                        st.write("")
-                        if st.button(f"🚨 Excluir TODO o Planejamento do Projeto ({so_replan})", type="primary", use_container_width=True):
-                            cursor.execute("DELETE FROM planejamento WHERE so = %s", (so_replan,))
-                            conn.commit()
-                            st.success(f"O planejamento completo da SO {so_replan} foi excluído!")
-                            time_sys.sleep(1.5)
-                            st.rerun()
+                        if so_replan_full != "- Selecione -":
+                            so_replan = so_replan_full.split(" - ")[0].strip()
                             
-                        st.markdown("---")
-                        st.write("**Ou apague apenas partes específicas:**")
-                        # -------------------------------------------------------
-
-                        df_wos_replan = wos_com_plano[wos_com_plano['so'] == so_replan]
-                        wos_list_formatada = ["- Selecione -"] + [f"{r['wo']} - {r['product_name'] if pd.notna(r['product_name']) else 'Desconhecido'} | Unidade: {r['unidade']}" for _, r in df_wos_replan.iterrows()]
-                        
-                        wo_und_replan = st.selectbox("2. Selecione a WO e Unidade para excluir:", wos_list_formatada, key="wo_und_replan")
-                        
-                        if wo_und_replan != "- Selecione -":
-                            if st.button("🗑️ Excluir Apenas Esta Alocação", use_container_width=True):
-                                parte_esq, parte_dir = wo_und_replan.split(" | Unidade: ")
-                                wo_excluir = parte_esq.split(" - ")[0].strip()
-                                und_excluir = parte_dir.strip()
-                                cursor.execute("DELETE FROM planejamento WHERE wo = %s AND unidade = %s", (wo_excluir, und_excluir))
+                            # --- NOVO: Botão para limpar a SO inteira de uma vez ---
+                            st.write("")
+                            if st.button(f"🚨 Excluir TODO o Planejamento do Projeto ({so_replan})", type="primary", use_container_width=True):
+                                cursor.execute("DELETE FROM planejamento WHERE so = %s", (so_replan,))
                                 conn.commit()
-                                st.success("Planejamento específico excluído! A WO voltou para a lista de pendentes.")
+                                st.success(f"O planejamento completo da SO {so_replan} foi excluído!")
                                 time_sys.sleep(1.5)
                                 st.rerun()
-                else:
-                    st.info("Não há nenhum cronograma ativo para limpar.")
+                                
+                            st.markdown("---")
+                            st.write("**Ou apague apenas partes específicas:**")
+                            # -------------------------------------------------------
+
+                            df_wos_replan = wos_com_plano[wos_com_plano['so'] == so_replan]
+                            wos_list_formatada = ["- Selecione -"] + [f"{r['wo']} - {r['product_name'] if pd.notna(r['product_name']) else 'Desconhecido'} | Unidade: {r['unidade']}" for _, r in df_wos_replan.iterrows()]
+                            
+                            wo_und_replan = st.selectbox("2. Selecione a WO e Unidade para excluir:", wos_list_formatada, key="wo_und_replan")
+                            
+                            if wo_und_replan != "- Selecione -":
+                                if st.button("🗑️ Excluir Apenas Esta Alocação", use_container_width=True):
+                                    parte_esq, parte_dir = wo_und_replan.split(" | Unidade: ")
+                                    wo_excluir = parte_esq.split(" - ")[0].strip()
+                                    und_excluir = parte_dir.strip()
+                                    cursor.execute("DELETE FROM planejamento WHERE wo = %s AND unidade = %s", (wo_excluir, und_excluir))
+                                    conn.commit()
+                                    st.success("Planejamento específico excluído! A WO voltou para a lista de pendentes.")
+                                    time_sys.sleep(1.5)
+                                    st.rerun()
+                    else:
+                        st.info("Não há nenhum cronograma ativo para limpar.")
         st.markdown("---")
 
     # A PARTIR DAQUI SÃO OS GRÁFICOS SOLICITADOS (RODAM LIVREMENTE EM MODOS ADMIN E VIEW)
