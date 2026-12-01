@@ -245,6 +245,10 @@ def init_db():
             init_cur.execute("ALTER TABLE projetos ADD COLUMN IF NOT EXISTS horas_vendidas NUMERIC DEFAULT 0.0")
             init_cur.execute("ALTER TABLE projetos ADD COLUMN IF NOT EXISTS linha TEXT")
             init_cur.execute("ALTER TABLE projetos ADD COLUMN IF NOT EXISTS categoria_produto TEXT")
+            init_cur.execute("ALTER TABLE projetos ADD COLUMN IF NOT EXISTS data_inicio_prevista TEXT")
+            init_cur.execute("ALTER TABLE projetos ADD COLUMN IF NOT EXISTS ordem_execucao INTEGER DEFAULT 1")
+            init_cur.execute("ALTER TABLE projetos ADD COLUMN IF NOT EXISTS prioridade INTEGER DEFAULT 2")
+            init_cur.execute("ALTER TABLE projetos ADD COLUMN IF NOT EXISTS max_ops INTEGER DEFAULT 1")
             init_cur.execute("ALTER TABLE planejamento ADD COLUMN IF NOT EXISTS unidade TEXT DEFAULT 'Geral'")
 
 # Executa a criação das tabelas APENAS UMA VEZ no servidor (Global)
@@ -1818,11 +1822,17 @@ elif menu_selecionado == "📋 Ordens de Produção":
         st.error("🔒 Acesso Restrito - Modo de Visualização Gerencial (Apenas Leitura)")
     else:
         st.markdown("## 📋 Gestão de Ordens de Produção")
+        mapa_prio_label = {1: "1 - Urgente", 2: "2 - Normal", 3: "3 - Baixa"}
+        mapa_prio_val = {"1 - Urgente": 1, "2 - Normal": 2, "3 - Baixa": 3}
+
         col_ord1, col_ord2 = st.columns(2)
         
         with col_ord1:
             with st.expander("➕ Cadastrar Nova SO/WO", expanded=True):
                 linhas_disponiveis = pd.read_sql_query("SELECT DISTINCT linha FROM colaboradores WHERE linha IS NOT NULL AND linha != ''", engine)['linha'].tolist()
+                if "Trabalho de Campo" not in linhas_disponiveis:
+                    linhas_disponiveis.append("Trabalho de Campo")
+                linhas_disponiveis.sort()
                 
                 df_categorias = pd.read_sql_query("SELECT categoria FROM categorias_produto ORDER BY categoria", engine)
                 cats_disponiveis = df_categorias['categoria'].tolist() if not df_categorias.empty else []
@@ -1843,6 +1853,23 @@ elif menu_selecionado == "📋 Ordens de Produção":
                     qtd_n = c_qtd.number_input("Quantidade*", min_value=1, step=1)
                     hr_ven = c_hr.number_input("Horas Vendidas / Estimadas*", min_value=0.0, step=0.5, value=0.0)
                     
+                    st.markdown("**⚙️ Parâmetros de Planejamento Automático**")
+                    c_p1, c_p2 = st.columns(2)
+                    dt_ini_prev_n = c_p1.date_input("Início Previsto (Liberação):", value=date.today(), format="DD/MM/YYYY")
+                    ordem_exec_n = c_p2.number_input(
+                        "Etapa / Ordem na SO:",
+                        min_value=1, max_value=10, value=1, step=1,
+                        help="Mesmo número = iniciam juntas (paralelas). Número maior = aguarda a etapa anterior terminar."
+                    )
+                    
+                    c_p3, c_p4 = st.columns(2)
+                    prio_n = c_p3.selectbox("Prioridade:", ["1 - Urgente", "2 - Normal", "3 - Baixa"], index=1)
+                    max_ops_n = c_p4.number_input(
+                        "Máx. Operadores Simultâneos:",
+                        min_value=1, max_value=10, value=1, step=1,
+                        help="Limite físico de pessoas trabalhando juntas nesta WO."
+                    )
+                    
                     if st.form_submit_button("💾 Criar Ordem / Reserva", type="primary", width="content"):
                         if not so_n or not cli_n or not prod_n or linha_n == "- Selecione -" or cat_n == "- Selecione -" or hr_ven <= 0:
                             st.error("❌ Preencha os campos obrigatórios (*). As Horas Vendidas/Estimadas devem ser maiores que zero.")
@@ -1853,16 +1880,29 @@ elif menu_selecionado == "📋 Ordens de Produção":
                             status_inicial = "Reserva Estratégica" if is_reserva else "Não iniciada"
                             
                             cursor.execute("""
-                                INSERT INTO projetos (so, wo, linha, categoria_produto, customer, item, product_name, qtde, status_producao, horas_vendidas) 
-                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                            """, (so_n.strip(), wo_final, linha_n, cat_n, cli_n.strip(), item_final, prod_n.strip(), qtd_n, status_inicial, hr_ven))
+                                INSERT INTO projetos (
+                                    so, wo, linha, categoria_produto, customer, item, product_name,
+                                    qtde, status_producao, horas_vendidas,
+                                    data_inicio_prevista, ordem_execucao, prioridade, max_ops
+                                ) 
+                                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                            """, (
+                                so_n.strip(), wo_final, linha_n, cat_n, cli_n.strip(), item_final, prod_n.strip(),
+                                qtd_n, status_inicial, hr_ven,
+                                dt_ini_prev_n.strftime("%Y-%m-%d"), int(ordem_exec_n), mapa_prio_val[prio_n], int(max_ops_n)
+                            ))
                             conn.commit()
                             st.success(f"✔️ {'Reserva de Slot' if is_reserva else 'Ordem de Produção'} registrada com sucesso!")
                             st.rerun()
 
         with col_ord2:
             with st.expander("✏️ Gerenciar / Atualizar Ordem", expanded=True):
-                df_status_edit = pd.read_sql_query("SELECT so, wo, customer, item, product_name, qtde, horas_vendidas, status_producao, categoria_produto FROM projetos WHERE UPPER(TRIM(status_producao)) != 'FINALIZADO' OR status_producao IS NULL", engine)
+                df_status_edit = pd.read_sql_query("""
+                    SELECT so, wo, customer, item, product_name, qtde, horas_vendidas, status_producao,
+                           categoria_produto, data_inicio_prevista, ordem_execucao, prioridade, max_ops
+                    FROM projetos
+                    WHERE UPPER(TRIM(status_producao)) != 'FINALIZADO' OR status_producao IS NULL
+                """, engine)
                 
                 if not df_status_edit.empty:
                     df_sos_ativas = df_status_edit[['so', 'customer']].drop_duplicates()
@@ -1878,7 +1918,6 @@ elif menu_selecionado == "📋 Ordens de Produção":
                         
                         if wo_edit_sel != "- Selecione -":
                             wo_clean_edit = str(wo_edit_sel.split(" - ")[0]).strip()
-                            
                             filtro_wo = df_wos_ativas[df_wos_ativas['wo'].astype(str).str.strip() == wo_clean_edit]
                             
                             if not filtro_wo.empty:
@@ -1899,7 +1938,24 @@ elif menu_selecionado == "📋 Ordens de Produção":
                                 c_ed1, c_ed2, c_ed3 = st.columns(3)
                                 nova_qtd = c_ed1.number_input("Quantidade", value=int(row_wo['qtde']) if pd.notna(row_wo['qtde']) else 1, min_value=1, step=1)
                                 novas_hr = c_ed2.number_input("Horas Vendidas", value=float(row_wo['horas_vendidas']) if pd.notna(row_wo['horas_vendidas']) else 0.0, min_value=0.0, step=0.5)
-                                novo_st = c_ed3.selectbox("Status", ["Não iniciada", "Em Montagem", "Finalizado", "Parado (Material)", "Reserva Estratégica"], index=["Não iniciada", "Em Montagem", "Finalizado", "Parado (Material)", "Reserva Estratégica"].index(row_wo['status_producao']) if row_wo['status_producao'] in ["Não iniciada", "Em Montagem", "Finalizado", "Parado (Material)", "Reserva Estratégica"] else 0)
+                                lista_st = ["Não iniciada", "Em Montagem", "Finalizado", "Parado (Material)", "Reserva Estratégica"]
+                                novo_st = c_ed3.selectbox("Status", lista_st, index=lista_st.index(row_wo['status_producao']) if row_wo['status_producao'] in lista_st else 0)
+                                
+                                # --- Campos de Planejamento Automático na Edição ---
+                                dt_prev_atual = pd.to_datetime(row_wo['data_inicio_prevista'], errors='coerce')
+                                dt_prev_val = dt_prev_atual.date() if pd.notna(dt_prev_atual) else date.today()
+                                ordem_val = int(row_wo['ordem_execucao']) if pd.notna(row_wo['ordem_execucao']) else 1
+                                prio_val = int(row_wo['prioridade']) if pd.notna(row_wo['prioridade']) else 2
+                                max_ops_val = int(row_wo['max_ops']) if pd.notna(row_wo['max_ops']) else 1
+                                
+                                c_edp1, c_edp2 = st.columns(2)
+                                nova_dt_prev = c_edp1.date_input("Início Previsto:", value=dt_prev_val, format="DD/MM/YYYY", key="ed_dt_prev_wo")
+                                nova_ordem = c_edp2.number_input("Etapa / Ordem na SO:", min_value=1, max_value=10, value=ordem_val, step=1, key="ed_ordem_wo")
+                                
+                                c_edp3, c_edp4 = st.columns(2)
+                                opcoes_prio = ["1 - Urgente", "2 - Normal", "3 - Baixa"]
+                                nova_prio = c_edp3.selectbox("Prioridade:", opcoes_prio, index=opcoes_prio.index(mapa_prio_label.get(prio_val, "2 - Normal")), key="ed_prio_wo")
+                                novo_max_ops = c_edp4.number_input("Máx. Operadores Simultâneos:", min_value=1, max_value=10, value=max_ops_val, step=1, key="ed_max_ops_wo")
                                 
                                 c_btn1, c_btn2 = st.columns([3, 1])
                                 
@@ -1907,8 +1963,18 @@ elif menu_selecionado == "📋 Ordens de Produção":
                                     if not novo_wo.strip() or not novo_nome.strip():
                                         st.error("A WO e o Produto não podem ficar em branco.")
                                     else:
-                                        cursor.execute("UPDATE projetos SET wo=%s, item=%s, product_name=%s, categoria_produto=%s, qtde=%s, horas_vendidas=%s, status_producao=%s WHERE so=%s AND wo=%s", 
-                                                       (novo_wo.strip(), novo_item.strip(), novo_nome.strip(), nova_cat, nova_qtd, novas_hr, novo_st, so_clean, wo_clean_edit))
+                                        cursor.execute("""
+                                            UPDATE projetos
+                                            SET wo=%s, item=%s, product_name=%s, categoria_produto=%s, qtde=%s,
+                                                horas_vendidas=%s, status_producao=%s,
+                                                data_inicio_prevista=%s, ordem_execucao=%s, prioridade=%s, max_ops=%s
+                                            WHERE so=%s AND wo=%s
+                                        """, (
+                                            novo_wo.strip(), novo_item.strip(), novo_nome.strip(), nova_cat, nova_qtd,
+                                            novas_hr, novo_st,
+                                            nova_dt_prev.strftime("%Y-%m-%d"), int(nova_ordem), mapa_prio_val[nova_prio], int(novo_max_ops),
+                                            so_clean, wo_clean_edit
+                                        ))
                                         
                                         if novo_wo.strip() != wo_clean_edit:
                                             cursor.execute("UPDATE planejamento SET wo=%s WHERE so=%s AND wo=%s", (novo_wo.strip(), so_clean, wo_clean_edit))
@@ -1932,7 +1998,20 @@ elif menu_selecionado == "📋 Ordens de Produção":
                     st.info("Nenhuma ordem ativa encontrada.")
 
         st.markdown("### 📊 Ordens Registradas")
-        st.dataframe(pd.read_sql_query("SELECT so, wo, item, linha, categoria_produto as \"Categoria\", customer, product_name, qtde, horas_vendidas, status_producao FROM projetos", engine), width="stretch", height=400)
+        df_ord_view = pd.read_sql_query("""
+            SELECT so as "SO", wo as "WO", linha as "Linha", categoria_produto as "Categoria",
+                   customer as "Cliente", product_name as "Produto", qtde as "Qtd",
+                   horas_vendidas as "Horas", data_inicio_prevista as "Início Previsto",
+                   COALESCE(ordem_execucao, 1) as "Etapa",
+                   COALESCE(prioridade, 2) as "Prioridade",
+                   COALESCE(max_ops, 1) as "Máx Ops",
+                   status_producao as "Status"
+            FROM projetos
+            ORDER BY so, COALESCE(ordem_execucao, 1), wo
+        """, engine)
+        df_ord_view = padronizar_datas_para_tela(df_ord_view, ['Início Previsto'])
+        df_ord_view['Prioridade'] = df_ord_view['Prioridade'].map(mapa_prio_label).fillna("2 - Normal")
+        st.dataframe(df_ord_view, width="stretch", height=400, hide_index=True)
 
 # ------------------------------------------
 # ABA: PLANEJAMENTO E ALOCAÇÃO 
