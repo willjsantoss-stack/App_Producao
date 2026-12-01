@@ -265,6 +265,11 @@ st.markdown("""
     </style>
     """, unsafe_allow_html=True)
 
+
+def classificar_vinculo(matricula):
+    """Matrícula só numérica = Contratado | Com letras (ex: Ter-01) = Terceiro."""
+    return "Contratado" if str(matricula).strip().isdigit() else "Terceiro"
+
 # ==========================================
 # 3. MOTOR DE CÁLCULO E FUNÇÕES GLOBAIS
 # ==========================================
@@ -1504,44 +1509,37 @@ elif menu_selecionado == "👥 Dash. RH":
         df_colab_rh = pd.read_sql_query("SELECT matricula, nome, linha, data_admissao, data_demissao FROM colaboradores", engine)
         df_ferias_rh = pd.read_sql_query("SELECT matricula, data_inicio, data_fim FROM ferias_colaboradores", engine)
         
-        df_ap_all = pd.read_sql_query("SELECT operador, data_registro, tipo, atividade, horas_normais, he_50, he_100, saldo_bh FROM apontamentos", engine)
+        df_ap_all = pd.read_sql_query(
+            "SELECT matricula, operador, data_registro, tipo, atividade, horas_normais, he_50, he_100, saldo_bh FROM apontamentos",
+            engine
+        )
         df_ap_all['data_dt'] = pd.to_datetime(df_ap_all['data_registro'], format='%d/%m/%Y', errors='coerce')
         df_ap_rh = df_ap_all[(df_ap_all['data_dt'].dt.date >= data_ini_rh) & (df_ap_all['data_dt'].dt.date <= data_fim_rh)].copy()
         
-        # --- CORREÇÃO DO BANCO DE HORAS (COMPATÍVEL COM HISTÓRICO ANTIGO) ---
+        # --- CORREÇÃO: FALTA LANÇADA FECHA O APONTAMENTO DO DIA ---
         def get_horas_efetivas_dia(r):
-            # 1. Banco de Horas (justifica a ausência para o saldo diário zerar e ficar verde)
+            # 1. Banco de Horas
             if 'Banco de Horas' in str(r['atividade']):
                 h_norm = float(r['horas_normais'] or 0)
-                if h_norm > 0:
-                    return h_norm
-                else:
-                    return abs(float(r['saldo_bh'] or 0))
-                    
-            # 2. Atestado Médico E Declaração Médica (justificam a ausência, ficam verde)
-            elif r['tipo'] == 'Atestado / Justificada' or 'Declaração Médica' in str(r['atividade']):
+                return h_norm if h_norm > 0 else abs(float(r['saldo_bh'] or 0))
+            # 2. Atestado, Declaração ou Falta/Atraso já lançados no sistema
+            elif r['tipo'] in ['Atestado / Justificada', 'Falta/Atraso'] or 'Declaração Médica' in str(r['atividade']):
                 return float(r['horas_normais'] or 0)
-                
-            # 3. Falta Injustificada Real (não abate a meta diária, fica vermelho)
-            elif r['tipo'] == 'Falta/Atraso':
-                return 0.0
-                
-            # 4. Dias Normais de Trabalho
+            # 3. Dias Normais de Trabalho
             else:
                 h_norm = float(r['horas_normais'] or 0)
                 he_50 = float(r['he_50'] or 0)
                 he_100 = float(r['he_100'] or 0)
-                bh_credito = max(0, float(r['saldo_bh'] or 0)) # Apenas soma se for BH positivo (crédito)
+                bh_credito = max(0, float(r['saldo_bh'] or 0))
                 return h_norm + he_50 + he_100 + bh_credito
 
         df_ap_rh['total_horas'] = df_ap_rh.apply(get_horas_efetivas_dia, axis=1)
-        # --------------------------------------------------------------------
+        df_ap_rh['mat_clean'] = df_ap_rh['matricula'].astype(str).str.strip()
         
         apont_dict = {}
-        for _, r in df_ap_rh.groupby(['operador', 'data_registro'])['total_horas'].sum().reset_index().iterrows():
-            apont_dict[(r['operador'], r['data_registro'])] = r['total_horas']
+        for _, r in df_ap_rh.groupby(['mat_clean', 'data_registro'])['total_horas'].sum().reset_index().iterrows():
+            apont_dict[(r['mat_clean'], r['data_registro'])] = r['total_horas']
         
-        # --- OTIMIZAÇÃO DE PERFORMANCE (PASSO 2) ---
         df_params = pd.read_sql_query("SELECT data_inicio, data_fim, carga_seg_qui, carga_sexta FROM parametros_jornada ORDER BY data_inicio DESC", engine)
 
         def get_carga_rapida(data_ref):
@@ -1555,7 +1553,7 @@ elif menu_selecionado == "👥 Dash. RH":
 
         ferias_set = set()
         for _, vf in df_ferias_rh.iterrows():
-            mat_f = vf['matricula']
+            mat_f = str(vf['matricula']).strip()
             try:
                 start_f = pd.to_datetime(vf['data_inicio']).date()
                 end_f = pd.to_datetime(vf['data_fim']).date()
@@ -1573,8 +1571,9 @@ elif menu_selecionado == "👥 Dash. RH":
             if d_adm > data_fim_rh or d_dem < data_ini_rh:
                 continue
 
-            linha_ponto = {'Operador': colab['nome']}
-            mat = colab['matricula']
+            mat = str(colab['matricula']).strip()
+            vinculo = classificar_vinculo(mat)
+            linha_ponto = {'Matrícula': mat, 'Vínculo': vinculo, 'Operador': colab['nome']}
             cap_mensal_operador = 0.0
             
             for d in dias_mes:
@@ -1599,27 +1598,32 @@ elif menu_selecionado == "👥 Dash. RH":
                     
                 cap_mensal_operador += meta
                 
-                apontado = apont_dict.get((colab['nome'], d_str_br_full), 0.0)
+                apontado = apont_dict.get((mat, d_str_br_full), 0.0)
                 saldo = apontado - meta
                 linha_ponto[d_str_br_curto] = round(saldo, 2)
                 
             tabela_ponto.append(linha_ponto)
-            # Adicionado a linha para permitir o cálculo correto por setor no absenteísmo
-            dados_carga_rh.append({'operador': colab['nome'], 'linha': colab['linha'], 'capacidade': cap_mensal_operador})
+            dados_carga_rh.append({
+                'matricula': mat,
+                'operador': colab['nome'],
+                'vinculo': vinculo,
+                'linha': colab['linha'],
+                'capacidade': cap_mensal_operador
+            })
             
         df_ponto_final = pd.DataFrame(tabela_ponto)
         
         if not df_ponto_final.empty:
-            df_ponto_final.set_index('Operador', inplace=True)
-            
-            # Filtra apenas as colunas que são efetivamente dias (evitando a coluna "linha" que dá KeyError)
-            colunas_dias = [d.strftime("%d/%m") for d in dias_mes if d.strftime("%d/%m") in df_ponto_final.columns]
-            
+            # Índice numérico único garantido (corrige KeyError no Styler em Dezembro)
+            df_ponto_final = df_ponto_final.reset_index(drop=True)
+            colunas_dias = list(dict.fromkeys([
+                d.strftime("%d/%m") for d in dias_mes if d.strftime("%d/%m") in df_ponto_final.columns
+            ]))
             try:
                 styled_df = df_ponto_final.style.map(color_ponto, subset=colunas_dias)
             except AttributeError:
                 styled_df = df_ponto_final.style.applymap(color_ponto, subset=colunas_dias)
-            st.dataframe(styled_df, width="stretch")
+            st.dataframe(styled_df, width="stretch", hide_index=True)
 
         st.markdown("---")
 
@@ -1628,7 +1632,6 @@ elif menu_selecionado == "👥 Dash. RH":
         
         df_carga = pd.DataFrame(dados_carga_rh)
         
-        # Alterado: Só exige que a tabela de carga (colaboradores) exista
         if not df_carga.empty:
             if not df_ap_rh.empty:
                 def calc_normais(r):
@@ -1652,62 +1655,67 @@ elif menu_selecionado == "👥 Dash. RH":
                 df_ap_rh['he50'] = df_ap_rh['he_50']
                 df_ap_rh['he100'] = df_ap_rh['he_100']
                 
-                df_consumo_op = df_ap_rh.groupby('operador')[['h_normais', 'paradas', 'atestados', 'banco_horas', 'he50', 'he100']].sum().reset_index()
+                df_consumo_op = df_ap_rh.groupby('mat_clean')[['h_normais', 'paradas', 'atestados', 'banco_horas', 'he50', 'he100']].sum().reset_index().rename(columns={'mat_clean': 'matricula'})
             else:
-                # NOVO: Se não houver apontamentos, cria estrutura zerada para mesclar
-                df_consumo_op = pd.DataFrame(columns=['operador', 'h_normais', 'paradas', 'atestados', 'banco_horas', 'he50', 'he100'])
+                df_consumo_op = pd.DataFrame(columns=['matricula', 'h_normais', 'paradas', 'atestados', 'banco_horas', 'he50', 'he100'])
             
             df_consumo_op['total_apontado'] = df_consumo_op[['h_normais', 'paradas', 'atestados', 'banco_horas', 'he50', 'he100']].sum(axis=1) if not df_consumo_op.empty else 0
             
-            df_plot_carga = pd.merge(df_carga, df_consumo_op, on='operador', how='left').fillna(0)
+            df_plot_carga = pd.merge(df_carga, df_consumo_op, on='matricula', how='left').fillna(0)
+            df_plot_carga['capacidade_liquida'] = (df_plot_carga['capacidade'] - df_plot_carga['banco_horas']).apply(lambda x: max(0, x))
+            
+            # --- SEPARAÇÃO DE HORAS DISPONÍVEIS: CONTRATADOS vs TERCEIROS ---
+            df_cont = df_plot_carga[df_plot_carga['vinculo'] == 'Contratado']
+            df_terc = df_plot_carga[df_plot_carga['vinculo'] == 'Terceiro']
+            
+            c_v1, c_v2, c_v3 = st.columns(3)
+            c_v1.metric("Horas Disponíveis (Total)", f"{df_plot_carga['capacidade_liquida'].sum():.1f}h", f"{len(df_plot_carga)} colaboradores", delta_color="off")
+            c_v2.metric("Horas Disponíveis (Contratados)", f"{df_cont['capacidade_liquida'].sum():.1f}h", f"{len(df_cont)} contratados", delta_color="off")
+            c_v3.metric("Horas Disponíveis (Terceiros)", f"{df_terc['capacidade_liquida'].sum():.1f}h", f"{len(df_terc)} terceiros", delta_color="off")
+            
+            filtro_vinc = st.radio(
+                "Visualizar no gráfico:",
+                ["Todos", "Contratados", "Terceiros"],
+                horizontal=True,
+                key="radio_vinculo_rh"
+            )
+            if filtro_vinc == "Contratados":
+                df_plot_carga = df_cont.copy()
+            elif filtro_vinc == "Terceiros":
+                df_plot_carga = df_terc.copy()
+            # ----------------------------------------------------------------
+
             df_plot_carga = df_plot_carga.sort_values(by='total_apontado', ascending=False)
             
-            # --- CAPACIDADE LÍQUIDA ---
-            df_plot_carga['capacidade_liquida'] = df_plot_carga['capacidade'] - df_plot_carga['banco_horas']
-            df_plot_carga['capacidade_liquida'] = df_plot_carga['capacidade_liquida'].apply(lambda x: max(0, x))
-            
-            # --- BASES DA COLUNA 2 (APONTAMENTOS) ---
-            # Removemos o Banco de Horas daqui!
-            base_paradas = df_plot_carga['h_normais']
-            base_atestados = base_paradas + df_plot_carga['paradas']
-            base_he50 = base_atestados + df_plot_carga['atestados'] # Pula o BH e vai direto pro HE
-            base_he100 = base_he50 + df_plot_carga['he50']
-            
-            # --- BASES DA COLUNA 1 (CAPACIDADE) ---
-            base_bh_capacidade = df_plot_carga['capacidade_liquida']
-            
-            # TOTALIZADORES
-            tot_cap = df_plot_carga['capacidade_liquida'].sum()
-            tot_hn = df_plot_carga['h_normais'].sum()
-            tot_par = df_plot_carga['paradas'].sum()
-            tot_ate = df_plot_carga['atestados'].sum()
-            tot_bh = df_plot_carga['banco_horas'].sum()
-            tot_he50 = df_plot_carga['he50'].sum()
-            tot_he100 = df_plot_carga['he100'].sum()
-            
-            fig_carga = go.Figure()
-            
-            # ==========================================
-            # COLUNA 1: A RÉGUA DE CAPACIDADE (offsetgroup=0)
-            # ==========================================
-            # Base verde escuro: O tempo que a empresa de facto tem para usar
-            fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['capacidade_liquida'], name=f'Disp. Líquida ({tot_cap:.1f}h)', marker_color='#28a745', offsetgroup=0))
-            
-            # Topo verde claro: O tempo que a empresa abriu mão (Banco de Horas) empilhado em cima
-            fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['banco_horas'], name=f'Folga / BH ({tot_bh:.1f}h)', marker_color='#85e0a3', offsetgroup=0, base=base_bh_capacidade))
-            
-            # ==========================================
-            # COLUNA 2: O QUE FOI APONTADO (offsetgroup=1)
-            # ==========================================
-            fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['h_normais'], name=f'Normais/Trab. ({tot_hn:.1f}h)', marker_color='#004a99', offsetgroup=1, base=0))
-            fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['paradas'], name=f'Paradas ({tot_par:.1f}h)', marker_color='#ffc107', offsetgroup=1, base=base_paradas))
-            fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['atestados'], name=f'Atestados/Faltas ({tot_ate:.1f}h)', marker_color='#dc3545', offsetgroup=1, base=base_atestados))
-            fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['he50'], name=f'HE 50% ({tot_he50:.1f}h)', marker_color='#fd7e14', offsetgroup=1, base=base_he50))
-            fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['he100'], name=f'HE 100% ({tot_he100:.1f}h)', marker_color='#d9480f', offsetgroup=1, base=base_he100))
-            
-            fig_carga.update_layout(barmode='group', height=450, margin=dict(l=20, r=20, t=30, b=20),
-                                    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5))
-            st.plotly_chart(fig_carga, width="stretch", key="bar_carga_rh")
+            if not df_plot_carga.empty:
+                base_paradas = df_plot_carga['h_normais']
+                base_atestados = base_paradas + df_plot_carga['paradas']
+                base_he50 = base_atestados + df_plot_carga['atestados']
+                base_he100 = base_he50 + df_plot_carga['he50']
+                base_bh_capacidade = df_plot_carga['capacidade_liquida']
+                
+                tot_cap = df_plot_carga['capacidade_liquida'].sum()
+                tot_hn = df_plot_carga['h_normais'].sum()
+                tot_par = df_plot_carga['paradas'].sum()
+                tot_ate = df_plot_carga['atestados'].sum()
+                tot_bh = df_plot_carga['banco_horas'].sum()
+                tot_he50 = df_plot_carga['he50'].sum()
+                tot_he100 = df_plot_carga['he100'].sum()
+                
+                fig_carga = go.Figure()
+                fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['capacidade_liquida'], name=f'Disp. Líquida ({tot_cap:.1f}h)', marker_color='#28a745', offsetgroup=0))
+                fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['banco_horas'], name=f'Folga / BH ({tot_bh:.1f}h)', marker_color='#85e0a3', offsetgroup=0, base=base_bh_capacidade))
+                fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['h_normais'], name=f'Normais/Trab. ({tot_hn:.1f}h)', marker_color='#004a99', offsetgroup=1, base=0))
+                fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['paradas'], name=f'Paradas ({tot_par:.1f}h)', marker_color='#ffc107', offsetgroup=1, base=base_paradas))
+                fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['atestados'], name=f'Atestados/Faltas ({tot_ate:.1f}h)', marker_color='#dc3545', offsetgroup=1, base=base_atestados))
+                fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['he50'], name=f'HE 50% ({tot_he50:.1f}h)', marker_color='#fd7e14', offsetgroup=1, base=base_he50))
+                fig_carga.add_trace(go.Bar(x=df_plot_carga['operador'], y=df_plot_carga['he100'], name=f'HE 100% ({tot_he100:.1f}h)', marker_color='#d9480f', offsetgroup=1, base=base_he100))
+                
+                fig_carga.update_layout(barmode='group', height=450, margin=dict(l=20, r=20, t=30, b=20),
+                                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="center", x=0.5))
+                st.plotly_chart(fig_carga, width="stretch", key="bar_carga_rh")
+            else:
+                st.info(f"Nenhum colaborador encontrado no filtro '{filtro_vinc}'.")
         else:
             st.info("Sem dados para a visão de capacidade.")
 
@@ -2453,25 +2461,27 @@ elif menu_selecionado == "📅 Planejamento de Carga":
         cursor.execute("SELECT data FROM feriados")
         feriados_bd_bal = [r[0] for r in cursor.fetchall()]
 
-        # --- NOVA LÓGICA: BUSCAR DISPENSAS (BANCO DE HORAS) DO PERÍODO ---
         df_ap_bh = pd.read_sql_query("SELECT matricula, data_registro, atividade, horas_normais, saldo_bh FROM apontamentos WHERE atividade LIKE '%%Banco de Horas%%'", engine)
-        
         df_ap_bh['data_dt'] = pd.to_datetime(df_ap_bh['data_registro'], format='%d/%m/%Y', errors='coerce').dt.date
         df_ap_bh = df_ap_bh[(df_ap_bh['data_dt'] >= dt_start_cap) & (df_ap_bh['data_dt'] <= dt_end_cap)]
         df_ap_bh = pd.merge(df_ap_bh, df_colabs_ativos_bal[['matricula', 'linha']], on='matricula', how='inner')
-        
+        df_ap_bh['vinculo'] = df_ap_bh['matricula'].apply(classificar_vinculo)
         df_ap_bh['bh_desconto'] = df_ap_bh.apply(lambda r: float(r['horas_normais']) if float(r['horas_normais'] or 0) > 0 else abs(float(r['saldo_bh'] or 0)), axis=1)
         
         bh_desconto_linha = df_ap_bh.groupby('linha')['bh_desconto'].sum().to_dict()
+        bh_desconto_cont_linha = df_ap_bh[df_ap_bh['vinculo'] == 'Contratado'].groupby('linha')['bh_desconto'].sum().to_dict()
+        bh_desconto_terc_linha = df_ap_bh[df_ap_bh['vinculo'] == 'Terceiro'].groupby('linha')['bh_desconto'].sum().to_dict()
         
-        cap_linha = {}
-        cap_total_fabrica = 0.0
+        cap_linha_cont, cap_linha_terc = {}, {}
         
         for _, colab in df_colabs_ativos_bal.iterrows():
             linha_op = colab['linha'] if pd.notna(colab['linha']) and colab['linha'].strip() != '' else 'Sem Setor'
-            if linha_op not in cap_linha: cap_linha[linha_op] = 0.0
+            if linha_op not in cap_linha_cont:
+                cap_linha_cont[linha_op] = 0.0
+                cap_linha_terc[linha_op] = 0.0
             
             mat = colab['matricula']
+            vinculo_op = classificar_vinculo(mat)
             d_adm = pd.to_datetime(colab['data_admissao'], format='%Y-%m-%d', errors='coerce').date() if pd.notna(colab['data_admissao']) and str(colab['data_admissao']).strip() != '' else date.min
             
             for d in date_list_cap:
@@ -2487,19 +2497,20 @@ elif menu_selecionado == "📅 Planejamento de Carga":
                     except: pass
                 if not (is_feriado or em_ferias):
                     c_sq, c_sx, _, _ = obter_parametros_dia(conn, d)
-                    if d.weekday() <= 3: 
-                        cap_linha[linha_op] += c_sq
-                        cap_total_fabrica += c_sq
-                    elif d.weekday() == 4: 
-                        cap_linha[linha_op] += c_sx
-                        cap_total_fabrica += c_sx
+                    h_dia = c_sq if d.weekday() <= 3 else (c_sx if d.weekday() == 4 else 0.0)
+                    if vinculo_op == "Contratado":
+                        cap_linha_cont[linha_op] += h_dia
+                    else:
+                        cap_linha_terc[linha_op] += h_dia
 
-        # --- APLICAR O DESCONTO DE BANCO DE HORAS NA CAPACIDADE ---
-        for linha in cap_linha:
-            desconto = bh_desconto_linha.get(linha, 0.0)
-            cap_linha[linha] = max(0, cap_linha[linha] - desconto) 
+        # Aplica o desconto de Banco de Horas separadamente por vínculo
+        for linha in cap_linha_cont:
+            cap_linha_cont[linha] = max(0, cap_linha_cont[linha] - bh_desconto_cont_linha.get(linha, 0.0))
+            cap_linha_terc[linha] = max(0, cap_linha_terc[linha] - bh_desconto_terc_linha.get(linha, 0.0))
         
-        cap_total_fabrica = max(0, cap_total_fabrica - sum(bh_desconto_linha.values()))
+        cap_total_cont = sum(cap_linha_cont.values())
+        cap_total_terc = sum(cap_linha_terc.values())
+        cap_total_fabrica = cap_total_cont + cap_total_terc
 
         if not df_gantt_raw.empty:
             df_plan_clean = df_gantt_raw[df_gantt_raw['so'] != '⏸️ AFASTAMENTO']
@@ -2509,7 +2520,12 @@ elif menu_selecionado == "📅 Planejamento de Carga":
             df_plan_agrupado = pd.DataFrame(columns=['linha', 'horas_planejadas'])
             total_plan_fabrica = 0.0
             
-        df_capacidade = pd.DataFrame(list(cap_linha.items()), columns=['linha', 'capacidade_h'])
+        df_capacidade = pd.DataFrame({
+            'linha': list(cap_linha_cont.keys()),
+            'cap_contratados': list(cap_linha_cont.values()),
+            'cap_terceiros': [cap_linha_terc[l] for l in cap_linha_cont.keys()]
+        })
+        df_capacidade['capacidade_h'] = df_capacidade['cap_contratados'] + df_capacidade['cap_terceiros']
         df_bh_desconto = pd.DataFrame(list(bh_desconto_linha.items()), columns=['linha', 'banco_horas'])
         
         df_balanco = pd.merge(df_capacidade, df_plan_agrupado, on='linha', how='left').fillna(0)
@@ -2521,20 +2537,22 @@ elif menu_selecionado == "📅 Planejamento de Carga":
         ocup_global_pct = (total_plan_fabrica / cap_total_fabrica * 100) if cap_total_fabrica > 0 else 0
         saldo_global = cap_total_fabrica - total_plan_fabrica
         
-        col_m1, col_m2, col_m3, col_m4 = st.columns(4)
-        col_m1.metric("Capacidade Total Líquida", f"{cap_total_fabrica:.0f}h")
-        col_m2.metric("Horas Planejadas", f"{total_plan_fabrica:.0f}h")
-        col_m3.metric("Saldo Livre (Ociosidade)", f"{saldo_global:.0f}h", delta=f"{saldo_global:.0f}h", delta_color="normal" if saldo_global >= 0 else "inverse")
-        col_m4.metric("Ocupação Global", f"{ocup_global_pct:.1f}%")
+        col_m1, col_m2, col_m3, col_m4, col_m5 = st.columns(5)
+        col_m1.metric("Cap. Total Líquida", f"{cap_total_fabrica:.0f}h")
+        col_m2.metric("Cap. Contratados", f"{cap_total_cont:.0f}h")
+        col_m3.metric("Cap. Terceiros", f"{cap_total_terc:.0f}h")
+        col_m4.metric("Horas Planejadas", f"{total_plan_fabrica:.0f}h", delta=f"Saldo: {saldo_global:.0f}h", delta_color="normal" if saldo_global >= 0 else "inverse")
+        col_m5.metric("Ocupação Global", f"{ocup_global_pct:.1f}%")
         
         df_balanco = df_balanco.sort_values('ocupacao_pct', ascending=False)
         
         fig_bal = go.Figure()
-        fig_bal.add_trace(go.Bar(x=df_balanco['linha'], y=df_balanco['capacidade_h'], name='Capacidade Líquida', marker_color='#28a745', offsetgroup=0))
+        fig_bal.add_trace(go.Bar(x=df_balanco['linha'], y=df_balanco['cap_contratados'], name='Cap. Contratados', marker_color='#28a745', offsetgroup=0))
+        fig_bal.add_trace(go.Bar(x=df_balanco['linha'], y=df_balanco['cap_terceiros'], name='Cap. Terceiros', marker_color='#20c997', offsetgroup=0, base=df_balanco['cap_contratados']))
         fig_bal.add_trace(go.Bar(x=df_balanco['linha'], y=df_balanco['banco_horas'], name='Folga / BH', marker_color='#85e0a3', offsetgroup=0, base=df_balanco['capacidade_h']))
         fig_bal.add_trace(go.Bar(x=df_balanco['linha'], y=df_balanco['horas_planejadas'], name='Demanda Planejada', marker_color='#004a99', offsetgroup=1, base=0))
         
-        fig_bal.update_layout(barmode='group', title="Gargalos e Ociosidade por Setor", yaxis_title="Horas", height=350, margin=dict(t=30, b=10))
+        fig_bal.update_layout(barmode='group', title="Gargalos e Ociosidade por Setor (Contratados vs. Terceiros)", yaxis_title="Horas", height=350, margin=dict(t=30, b=10))
         st.plotly_chart(fig_bal, width="stretch", key="bar_balanco_capacidade")
         
     else:
