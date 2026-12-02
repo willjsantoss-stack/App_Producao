@@ -516,6 +516,67 @@ def preparar_imagem_pdf(caminho):
 # ==========================================
 # MOTOR APS LITE - ALOCAÇÃO AUTOMÁTICA (FASE 2)
 # ==========================================
+def _normalizar_etapa(texto: str) -> str:
+    t = str(texto or "").strip().lower()
+    if "mec" in t:
+        return "Mecânica"
+    if "elét" in t or "elet" in t:
+        return "Elétrica"
+    if "disj" in t:
+        return "Disjuntor"
+    if "test" in t:
+        return "Teste"
+    return str(texto or "").strip()
+
+
+def render_config_etapas_so(so_id: str) -> dict:
+    """Desenha os campos de data, ordem e regra (paralelo ou %) para Mecânica, Elétrica e Disjuntor."""
+    etapas_editaveis = ["Mecânica", "Elétrica", "Disjuntor"]
+    config_so = {}
+
+    for idx, etapa in enumerate(etapas_editaveis, start=1):
+        c1, c2, c3, c4 = st.columns([1.1, 1.4, 1.8, 1.1])
+
+        with c1:
+            ordem = st.number_input(
+                f"Ordem ({etapa})",
+                min_value=1, max_value=3, value=idx, step=1,
+                key=f"aps_{so_id}_{etapa}_ordem"
+            )
+        with c2:
+            dt_ini = st.date_input(
+                f"Início ({etapa})",
+                value=date.today(), format="DD/MM/YYYY",
+                key=f"aps_{so_id}_{etapa}_dt"
+            )
+        with c3:
+            if ordem == 1:
+                modo = "Início Direto"
+                st.text_input("Regra", value=modo, disabled=True, key=f"aps_{so_id}_{etapa}_modo_fix")
+            else:
+                modo = st.selectbox(
+                    "Regra",
+                    options=["Paralelo", "Após % da anterior"],
+                    key=f"aps_{so_id}_{etapa}_modo"
+                )
+        with c4:
+            if ordem == 1 or modo == "Paralelo":
+                perc = 0
+                st.number_input("% Gatilho", min_value=0, max_value=100, value=0, disabled=True, key=f"aps_{so_id}_{etapa}_perc_fix")
+            else:
+                perc = st.number_input("% Gatilho", min_value=1, max_value=100, value=100, step=10, key=f"aps_{so_id}_{etapa}_perc")
+
+        config_so[etapa] = {
+            "ordem": int(ordem),
+            "data_inicio": dt_ini,
+            "modo": modo,
+            "percentual": int(perc)
+        }
+
+    st.info("⚡ **Teste (Automático — Última Etapa):** inicia automaticamente após finalizar 100% da **Mecânica** e da **Elétrica**.")
+    return config_so
+
+
 def executar_motor_alocacao_automatica(
     df_wos_alvo,
     df_colabs,
@@ -525,17 +586,13 @@ def executar_motor_alocacao_automatica(
     ausencias_dict,
     df_params_jornada,
     fator_seguranca_pct=10,
-    horizonte_dias=180
+    horizonte_dias=180,
+    regras_etapas_so=None
 ):
-    """
-    Aloca WOs automaticamente em memória respeitando:
-    - Capacidade finita diária (descontando feriados, férias, ausências e plano já existente)
-    - Prioridade da SO (1-Urgente, 2-Normal, 3-Baixa)
-    - Dependência por Etapa (ordem_execucao: iguais = paralelas; maior = aguarda etapa anterior)
-    - Limite físico de operadores simultâneos (max_ops) com afinidade de operador
-    """
     if df_wos_alvo.empty or df_colabs.empty:
         return pd.DataFrame(), ["Nenhuma WO pendente ou colaborador ativo encontrado."]
+
+    regras_etapas_so = regras_etapas_so or {}
 
     # 1. Cache rápido de carga diária por data
     params_list = []
@@ -558,10 +615,9 @@ def executar_motor_alocacao_automatica(
                 return c_sq if d.weekday() <= 3 else c_sx
         return 8.17 if d.weekday() <= 3 else 6.25
 
-    # 2. Mapa de ocupação atual: ocupacao[(matricula, data_iso)] = horas_ocupadas
+    # 2. Mapa de ocupação atual
     ocupacao = {}
     carga_total_op = {}
-
     if not df_plan_existente.empty:
         for _, r in df_plan_existente.iterrows():
             m = str(r['matricula']).strip()
@@ -573,19 +629,30 @@ def executar_motor_alocacao_automatica(
     for (m, dt_iso), h_aus in ausencias_dict.items():
         ocupacao[(m, dt_iso)] = ocupacao.get((m, dt_iso), 0.0) + float(h_aus or 0.0)
 
-    # 3. Preparação dos colaboradores por linha
+    # 3. Preparação dos colaboradores
     df_c = df_colabs.copy()
     df_c['matricula'] = df_c['matricula'].astype(str).str.strip()
     df_c['linha_norm'] = df_c['linha'].fillna("").astype(str).str.strip()
     df_c['d_adm'] = pd.to_datetime(df_c['data_admissao'], errors='coerce').dt.date.fillna(date.min)
 
-    # 4. Ordenação das WOs: agrupa por prioridade/data da SO e depois por etapa (ordem_execucao)
+    # 4. Aplica regras de data/ordem vindas da tela (e trava Teste sempre por último = 99)
     df_w = df_wos_alvo.copy()
     df_w['prioridade'] = pd.to_numeric(df_w['prioridade'], errors='coerce').fillna(2).astype(int)
     df_w['ordem_execucao'] = pd.to_numeric(df_w['ordem_execucao'], errors='coerce').fillna(1).astype(int)
     df_w['max_ops'] = pd.to_numeric(df_w['max_ops'], errors='coerce').fillna(1).astype(int).clip(lower=1)
     df_w['horas_vendidas'] = pd.to_numeric(df_w['horas_vendidas'], errors='coerce').fillna(0.0)
     df_w['dt_prev'] = pd.to_datetime(df_w['data_inicio_prevista'], errors='coerce').dt.date.fillna(date.today())
+    df_w['etapa_norm'] = df_w['linha'].apply(_normalizar_etapa)
+
+    for idx_w, r_w in df_w.iterrows():
+        so_w = str(r_w['so']).strip()
+        et_w = r_w['etapa_norm']
+        if et_w == "Teste":
+            df_w.at[idx_w, 'ordem_execucao'] = 99
+        elif so_w in regras_etapas_so and et_w in regras_etapas_so[so_w]:
+            cfg_e = regras_etapas_so[so_w][et_w]
+            df_w.at[idx_w, 'ordem_execucao'] = cfg_e['ordem']
+            df_w.at[idx_w, 'dt_prev'] = cfg_e['data_inicio']
 
     so_rank = df_w.groupby('so').agg(
         so_prio=('prioridade', 'min'),
@@ -597,7 +664,24 @@ def executar_motor_alocacao_automatica(
     hoje = date.today()
     alocacoes_novas = []
     alertas = []
-    fim_etapa = {} # (so, ordem_execucao) -> maior data de término
+    fim_etapa = {}
+    fim_por_etapa_nome = {}
+    diario_etapa = {}
+
+    def data_atingiu_percentual(so_k, ordem_ant, perc):
+        mapa_dias = diario_etapa.get((so_k, ordem_ant), {})
+        if not mapa_dias:
+            return None
+        total_h = sum(mapa_dias.values())
+        if total_h <= 0:
+            return max(mapa_dias.keys())
+        alvo_h = total_h * (perc / 100.0)
+        acum = 0.0
+        for d_k in sorted(mapa_dias.keys()):
+            acum += mapa_dias[d_k]
+            if acum + 0.01 >= alvo_h:
+                return d_k + timedelta(days=1) if perc >= 100 else d_k
+        return max(mapa_dias.keys()) + timedelta(days=1)
 
     def primeiro_dia_livre(mat, d_adm, dt_inicio):
         for offset in range(horizonte_dias):
@@ -617,6 +701,7 @@ def executar_motor_alocacao_automatica(
         so_id = str(wo_row['so']).strip()
         wo_id = str(wo_row['wo']).strip()
         linha_wo = str(wo_row['linha'] or "").strip()
+        etapa_norm = wo_row['etapa_norm']
         ordem = int(wo_row['ordem_execucao'])
         max_ops = int(wo_row['max_ops'])
         horas_base = float(wo_row['horas_vendidas'])
@@ -626,21 +711,38 @@ def executar_motor_alocacao_automatica(
             continue
 
         horas_totais = round(horas_base * (1.0 + fator_seguranca_pct / 100.0), 2)
-
-        # Data mínima: respeita início previsto, hoje e término da etapa anterior da mesma SO
         dt_min = max(wo_row['dt_prev'], hoje)
-        if ordem > 1:
+
+        # Regra 1: Teste sempre aguarda término de 100% da Mecânica e Elétrica
+        if etapa_norm == "Teste":
+            fins_req = [
+                fim_por_etapa_nome[(so_id, req)]
+                for req in ["Mecânica", "Elétrica"]
+                if (so_id, req) in fim_por_etapa_nome
+            ]
+            if fins_req:
+                dt_min = max(hoje, max(fins_req) + timedelta(days=1))
+        # Regra 2: Etapas configuradas com Paralelo ou % da anterior
+        elif so_id in regras_etapas_so and etapa_norm in regras_etapas_so[so_id]:
+            cfg_e = regras_etapas_so[so_id][etapa_norm]
+            if cfg_e["modo"] == "Após % da anterior" and ordem > 1:
+                ordens_ant = [o for (s, o) in diario_etapa.keys() if s == so_id and o < ordem]
+                if ordens_ant:
+                    ordem_prev = max(ordens_ant)
+                    dt_gatilho = data_atingiu_percentual(so_id, ordem_prev, cfg_e["percentual"])
+                    if dt_gatilho:
+                        dt_min = max(dt_min, dt_gatilho)
+        # Regra padrão (usada pelo Simulador ou WOs sem regra customizada)
+        elif ordem > 1:
             etapas_ant = [dt_f for (s, o), dt_f in fim_etapa.items() if s == so_id and o < ordem]
             if etapas_ant:
                 dt_min = max(dt_min, max(etapas_ant) + timedelta(days=1))
 
-        # Filtra operadores da linha
         ops_linha = df_c[df_c['linha_norm'] == linha_wo]
         if ops_linha.empty:
             alertas.append(f"❌ WO {wo_id} (SO {so_id}): nenhum colaborador ativo na linha '{linha_wo}'.")
             continue
 
-        # Escolhe os operadores livres mais cedo (balanceando carga)
         candidatos = []
         for _, op in ops_linha.iterrows():
             m = op['matricula']
@@ -694,6 +796,12 @@ def executar_motor_alocacao_automatica(
                     ocupacao[(mat_op, d_iso)] = round(usado + alocar, 2)
                     carga_total_op[mat_op] = round(carga_total_op.get(mat_op, 0.0) + alocar, 2)
                     horas_rest = round(horas_rest - alocar, 2)
+
+                    chave_et = (so_id, ordem)
+                    if chave_et not in diario_etapa:
+                        diario_etapa[chave_et] = {}
+                    diario_etapa[chave_et][d_loop] = diario_etapa[chave_et].get(d_loop, 0.0) + alocar
+
                     if d_loop > maior_data_wo:
                         maior_data_wo = d_loop
 
@@ -702,10 +810,13 @@ def executar_motor_alocacao_automatica(
             if horas_rest > 0.05:
                 alertas.append(f"⚠️ WO {wo_id} ({nome_op}): faltou capacidade no horizonte de {horizonte_dias} dias ({horas_rest:.2f}h não alocadas).")
 
-        # Atualiza o fim da etapa para liberar etapas dependentes
         chave_etapa = (so_id, ordem)
         if chave_etapa not in fim_etapa or maior_data_wo > fim_etapa[chave_etapa]:
             fim_etapa[chave_etapa] = maior_data_wo
+
+        chave_nome = (so_id, etapa_norm)
+        if chave_nome not in fim_por_etapa_nome or maior_data_wo > fim_por_etapa_nome[chave_nome]:
+            fim_por_etapa_nome[chave_nome] = maior_data_wo
 
     return pd.DataFrame(alocacoes_novas), alertas
 
@@ -2255,6 +2366,14 @@ elif menu_selecionado == "📅 Planejamento de Carga":
                 fator_seg_auto = c_a2.slider("Margem de Segurança (%):", 0, 50, 10, 5, key="sl_fator_aps_auto")
                 horizonte_auto = c_a3.number_input("Horizonte Máx. (dias):", min_value=30, max_value=365, value=180, step=30, key="ni_horiz_aps_auto")
 
+                regras_etapas_so = {}
+                if sos_sel_auto:
+                    st.markdown("#### ⚙️ Datas de Início e Hierarquia por Projeto (SO)")
+                    for so_label in sos_sel_auto:
+                        so_cod = so_label.split(" - ")[0].strip()
+                        with st.expander(f"📅 Configurar Etapas — {so_label}", expanded=False):
+                            regras_etapas_so[so_cod] = render_config_etapas_so(so_cod)
+
                 if st.button("🚀 Gerar Prévia de Alocação Automática", type="primary", use_container_width=True, key="btn_rodar_aps_auto"):
                     if not sos_sel_auto:
                         st.warning("Selecione ao menos um projeto (SO).")
@@ -2308,7 +2427,8 @@ elif menu_selecionado == "📅 Planejamento de Carga":
                                 ausencias_dict=aus_run,
                                 df_params_jornada=df_params_run,
                                 fator_seguranca_pct=fator_seg_auto,
-                                horizonte_dias=int(horizonte_auto)
+                                horizonte_dias=int(horizonte_auto),
+                                regras_etapas_so=regras_etapas_so
                             )
 
                             st.session_state['aps_previa_df'] = df_previa
